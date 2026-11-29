@@ -80,6 +80,7 @@ SCENARIO SETTINGS
 
 Run:  python mujoco_drone_generator.py --out data/mj_drone_wind --n 1200
       python mujoco_drone_generator.py --out data/mj_drone_wind --n 1200 --wind-max 3   (override wind)
+      python mujoco_drone_generator.py --out data/mj_drone_wind_20ms --n 1200 --dt 0.02   (50 Hz data)
       python mujoco_drone_generator.py --out data/mj_drone --n 5 --verify
       python mujoco_drone_generator.py --replay data/mj_drone/3.pt   (viewer)
 On ROAR, split with --start (array task index * n) so seeds never overlap.
@@ -819,6 +820,7 @@ if __name__ == "__main__":
     ap.add_argument("--speed", type=float, default=1.0)
     ap.add_argument("--wind-max", type=float, default=None, help="mean wind, m/s (default: GenSettings.wind_max)")
     ap.add_argument("--gust-std", type=float, default=None, help="gust std, m/s (default: GenSettings.gust_std)")
+    ap.add_argument("--dt", type=float, default=None, help="recorded timestep, s (default: GenSettings, 0.01)")
     a = ap.parse_args()
     if a.replay:
         replay(a.replay, a.speed)
@@ -828,4 +830,10 @@ if __name__ == "__main__":
             gs = dataclasses.replace(gs, wind_max=a.wind_max)
         if a.gust_std is not None:
             gs = dataclasses.replace(gs, gust_std=a.gust_std)
+        if a.dt is not None:
+            #Controller and recording both once per frame, so every command is held for the full dt
+            steps = round(a.dt / gs.timestep)
+            if abs(steps * gs.timestep - a.dt) > 1e-12:
+                raise ValueError(f"--dt must be a multiple of the physics timestep {gs.timestep} s")
+            gs = dataclasses.replace(gs, substeps=steps, ctrl_every=steps)
         generate(a.out, a.n, a.start, a.seed, gs=gs, verify=a.verify)

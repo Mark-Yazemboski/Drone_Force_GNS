@@ -16,8 +16,15 @@ from plot_training_history import plot_loss_history
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 
+# ---------------- timestep ----------------
+# Model timestep (s). The data must be generated at this dt:
+#   python mujoco_drone_generator.py --out data/MPC_mj_drone_wind_20ms --n 1200 --dt 0.02
+# Everything below that is per step (slip speeds, GIF frame stride) follows from it.
+DT = 0.02
+
 # ---------------- data ----------------
-trajectory_folder = os.path.join(script_dir, "data/MPC_mj_drone_wind")
+#10 ms data keeps its original folder name; other timesteps get _<ms>ms on the end
+trajectory_folder = os.path.join(script_dir, "data/MPC_mj_drone_wind" + ("" if DT == 0.01 else f"_{round(DT * 1000)}ms"))
 # Fixed split of 500 trajectories: 0-299 training pool, 300-399 validation, 400-499 test.
 # Val and test never change, so every run (and every ablation) is scored on the same
 # data. N_train picks how much of the pool to train on; smaller runs use the first
@@ -37,7 +44,9 @@ if os.path.exists(config_path):
     with open(config_path) as f:
         drone = DroneConfig(**json.load(f))
 else:
-    drone = DroneConfig()
+    drone = DroneConfig(dt=DT)
+if abs(drone.dt - DT) > 1e-9:
+    raise ValueError(f"{trajectory_folder} was generated at dt = {drone.dt} s, but DT = {DT} s")
 
 # ---------------- training ----------------
 settings = DroneTrainSettings(
@@ -88,6 +97,8 @@ settings = DroneTrainSettings(
     contact_steps=77600, contact_lr=2e-4,
     w_fric_dir=1.0, w_fric_mag=1.0, w_fric_cone=1.0,
     mu_init=0.3, learn_mu=True,
+    slip_v0=0.03 * DT,              # slip gate: 0.03 m/s, in m/step
+    slip_tau=0.01 * DT,             # its softness: 0.01 m/s, in m/step
     contact_noise_frac=None,
     friction_cap=None,
     w_contact_reversal = 1e-2,
@@ -100,7 +111,7 @@ settings = DroneTrainSettings(
     best_metric="val_huber",         # checkpoint kept: "val_loss" (MSE), "val_huber", or "pad_err" (pad error after val_horizon)
 )
 
-run_name = "noisestuff"
+run_name = f"noisestuff_{round(DT * 1000)}ms"
 model_folder_path = os.path.join(script_dir, "models", run_name)
 save_model_path = os.path.join(model_folder_path, run_name + ".pt")
 
@@ -117,7 +128,7 @@ closed_loop_kinds = ("tap", "push", "slide", "arc")   # cycled through; None = t
 closed_loop_seed = 1234                         # same seed -> same scenarios across runs, so runs compare
 N_visualize = 9                                 # PNG + GIF for the first N closed-loop runs
 sanity_check = True                             # also fly the first push with the contact network off
-gif_stride = 3                                  # draw every 3rd frame (100 Hz data -> ~33 fps GIF)
+gif_stride = max(1, round(0.03 / DT))           # every frame ~0.03 s apart (~33 fps GIF)
 
 # Open-loop evaluation: every test trajectory replayed from its recorded rotor speeds,
 # no controller, from 4 start points (in air, just before contact, mid contact, just

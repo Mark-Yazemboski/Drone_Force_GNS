@@ -349,7 +349,7 @@ def closed_loop_metrics(true, pred, onestep, sc, cfg_true, touch_N=0.2, impact_N
         idx = np.flatnonzero(Fn > touch_N)
         return idx[0] if idx.size else None
 
-    dt = true["com"].shape[0] and (1.0 / 100.0)
+    dt = cfg_true.dt
     a, b = onset(Fn_t), onset(pred["F_contact"][:T] @ n)
     out["contact_onset_err_ms"] = float(1e3 * (b - a) * dt) if (a is not None and b is not None) else float("nan")
     # Signed errors can cancel across runs and a missing contact is NaN (dropped
