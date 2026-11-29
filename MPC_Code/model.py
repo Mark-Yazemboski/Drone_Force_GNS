@@ -87,12 +87,19 @@ class Drone_Dynamics:
 
     def check_compiled(self, name, compiled_result, reference_result):
         #Once per compiled function: the largest difference from the uncompiled result, relative to each tensor's size.
-        #Float reordering gives ~1e-5; anything over 1e-3 means the compiled version is wrong, so it's turned off.
-        error = max(((a - b).abs().max() / (b.abs().max() + 1e-12)).item()
-                    for a, b in zip(compiled_result, reference_result))
+        #Each tensor's size is floored at 1e-3 of the largest one, so a tensor that is all zeros (D in free flight,
+        #where nothing depends on the inputs through the contact force) is judged against the others, not against
+        #its own round-off. Float reordering gives ~1e-5; anything over 1e-3 means the compiled version is wrong,
+        #so it's turned off.
+        sizes = [b.abs().max().item() for b in reference_result]
+        floor = 1e-3 * max(sizes)
+        errors = [(a - b).abs().max().item() / max(size, floor)
+                  for a, b, size in zip(compiled_result, reference_result, sizes)]
+        error = max(errors)
         self._compile_checked[name] = True
         if error > 1e-3:
-            print(f"compiled {name} differs from the uncompiled version ({error:.1e}) - turning it off")
+            print(f"compiled {name} differs from the uncompiled version ({error:.1e}; per output: "
+                  + ", ".join(f"{e:.1e}" for e in errors) + ") - turning it off")
             if name == "step":
                 self._compiled_step = None
             else:
