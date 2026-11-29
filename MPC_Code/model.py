@@ -65,10 +65,41 @@ class Drone_Dynamics:
 
         self.u_hover = self.calculate_hover_inputs()
 
+        #Compiled versions of the rollout step and the horizon Jacobians (enable_compile); None runs them as written
+        self._compiled_step = None
+        self._compiled_jacobians = None
+        self._compile_checked = dict(step=False, jacobians=False)
+
         #Body-frame inertia and its inverse (the world-frame inverse is R I^-1 R^T, so no solve is needed)
         self.I_body = self.model.J_body * self.mass
         self.I_body_inv = torch.linalg.inv(self.I_body)
 
+
+    def enable_compile(self):
+        #Compiles the two hot paths with torch.compile: the rollout step and the horizon Jacobians. Each compiles on its
+        #first call (about a minute each), then runs as one fused graph instead of hundreds of small ops; both trace
+        #as a single graph with no breaks. On the GPU, the Jacobians also use CUDA graphs (mode="reduce-overhead"),
+        #which removes the per-kernel launch overhead; that needs the same shapes every call, which the fixed horizon
+        #gives. The first compiled call of each is checked against the uncompiled version (check_compiled).
+        self._compiled_step = torch.compile(self.rollout_step, dynamic=False)
+        mode = "reduce-overhead" if self.device.type == "cuda" else "default"
+        self._compiled_jacobians = torch.compile(self.horizon_jacobians, dynamic=False, mode=mode)
+
+    def check_compiled(self, name, compiled_result, reference_result):
+        #Once per compiled function: the largest difference from the uncompiled result, relative to each tensor's size.
+        #Float reordering gives ~1e-5; anything over 1e-3 means the compiled version is wrong, so it's turned off.
+        error = max(((a - b).abs().max() / (b.abs().max() + 1e-12)).item()
+                    for a, b in zip(compiled_result, reference_result))
+        self._compile_checked[name] = True
+        if error > 1e-3:
+            print(f"compiled {name} differs from the uncompiled version ({error:.1e}) - turning it off")
+            if name == "step":
+                self._compiled_step = None
+            else:
+                self._compiled_jacobians = None
+            return False
+        print(f"compiled {name} matches the uncompiled version (max relative difference {error:.1e})")
+        return True
 
     def thrust_mixer(self):
         #Rotor thrusts (4,) -> [total thrust, roll moment, pitch moment, yaw moment] about the COM, body frame
@@ -379,6 +410,11 @@ class Drone_Dynamics:
                           x[:, 10:13] - x_nom[:, 10:13], x[:, 13:16] - x_nom[:, 13:16], x[:, 16:19] - x_nom[:, 16:19]], dim=-1)
 
 
+    def rollout_step(self, state, rotor_speeds, MPC_dt_multiple):
+        #One step of the nominal rollout: the next state (B, 19) and the outputs at this state (B, 17)
+        next_state, _, info = self.propagate_multi(state, rotor_speeds, MPC_dt_multiple)
+        return next_state, self.outputs(state, info["F_n"])
+
     def rollout(self, state_vector, input_sequence, MPC_dt_multiple, with_outputs=False):
         #Nominal trajectory over the horizon (no gradients). This part is sequential, since each
         #state depends on the one before it, but it's cheap (one forward pass per step).
@@ -389,10 +425,18 @@ class Drone_Dynamics:
         with torch.no_grad():
             nominal_states = [state_vector]
             for rotor_speeds in input_sequence:
-                state = nominal_states[-1].unsqueeze(0)
-                next_state, _, info = self.propagate_multi(state, rotor_speeds.unsqueeze(0), MPC_dt_multiple)
-                if with_outputs:
-                    nominal_outputs.append(self.outputs(state, info["F_n"])[0])
+                state, rotor_speeds = nominal_states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0)
+                if self._compiled_step is None:
+                    next_state, output = self.rollout_step(state, rotor_speeds, MPC_dt_multiple)
+                elif not self._compile_checked["step"]:
+                    #The uncompiled call goes first: it fills the model's edge cache, so the compiled version is
+                    #traced with the cache already full (otherwise it compiles twice)
+                    next_state, output = self.rollout_step(state, rotor_speeds, MPC_dt_multiple)
+                    self.check_compiled("step", self._compiled_step(state, rotor_speeds, MPC_dt_multiple),
+                                        (next_state, output))
+                else:
+                    next_state, output = self._compiled_step(state, rotor_speeds, MPC_dt_multiple)
+                nominal_outputs.append(output[0])
                 nominal_states.append(next_state[0])
         if with_outputs:
             return torch.stack(nominal_states), torch.stack(nominal_outputs)
@@ -400,6 +444,19 @@ class Drone_Dynamics:
 
 
     def linearize_horizon(self, nominal_states, input_sequence, MPC_dt_multiple):
+        #Linearizes the dynamics about every step of the horizon at once (compiled if enable_compile was called).
+        #The compiled results are copied out, since CUDA graphs reuse their output memory on the next call.
+        if self._compiled_jacobians is None:
+            return self.horizon_jacobians(nominal_states, input_sequence, MPC_dt_multiple)
+        if not self._compile_checked["jacobians"]:
+            #The uncompiled call goes first, for the same reason as in rollout
+            reference = self.horizon_jacobians(nominal_states, input_sequence, MPC_dt_multiple)
+            self.check_compiled("jacobians", self._compiled_jacobians(nominal_states, input_sequence, MPC_dt_multiple),
+                                reference)
+            return reference
+        return tuple(t.clone() for t in self._compiled_jacobians(nominal_states, input_sequence, MPC_dt_multiple))
+
+    def horizon_jacobians(self, nominal_states, input_sequence, MPC_dt_multiple):
         #Linearizes the dynamics about EVERY step of the horizon at once.
         #nominal_states (N, 19), input_sequence (N, 4): the nominal state and input at each step
         #Returns A (N, 18, 18), B (N, 18, 4), C (N, 17, 18), D (N, 17, 4),
@@ -430,11 +487,12 @@ class Drone_Dynamics:
             #One Jacobian of the sum then gives the Jacobians of all N steps at once.
             return torch.cat([state_diff, output_diff], dim=-1).sum(0)
 
-        #Compute the Jacobians of the function g with respect to the state and input deviations.
+        #Compute the Jacobians of the function g with respect to the state and input deviations
+        #(reverse mode, all 35 output rows at once; torch.func so it can be compiled as one graph).
         #Jx: (35, N, 18), Ju: (35, N, 4) -> reordered so the horizon step comes first
         zeros_dx = torch.zeros(N, 18, device=self.device)
         zeros_du = torch.zeros(N, 4, device=self.device)
-        Jx, Ju = torch.autograd.functional.jacobian(g, (zeros_dx, zeros_du), vectorize=True)
+        Jx, Ju = torch.func.jacrev(g, argnums=(0, 1))(zeros_dx, zeros_du)
         Jx = Jx.permute(1, 0, 2)
         Ju = Ju.permute(1, 0, 2)
 

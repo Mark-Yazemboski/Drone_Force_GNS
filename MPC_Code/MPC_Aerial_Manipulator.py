@@ -47,23 +47,10 @@ Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "Trained_Model.pt"
 #which removes the small phantom force the model predicts while hovering just off the wall. None = the model as trained.
 CONTACT_CUTOFF_GAP = 0.001
 
-#Adaptive re-linearization along the horizon. Jacobians are computed fresh at every horizon step where the contact
-#is changing, and every RELINEARIZE_EVERY steps elsewhere; the steps in between reuse the latest fresh Jacobians.
-#The nominal states and outputs are still fresh at every step (from the rollout). RELINEARIZE_EVERY = 1 linearizes
-#every step, the original behavior.
-RELINEARIZE_EVERY = 5
-GATE_TRANSITION = (0.05, 0.95)  #MPC contact gate values that count as the contact changing
-GATE_JUMP = 0.1                 #also re-linearize when the gate has moved this much since the last fresh step
-
-#Horizon steps that get fresh Jacobians, from the MPC contact gate at each nominal step
-def relinearization_steps(gates):
-    fresh_steps = [0]
-    for k in range(1, len(gates)):
-        changing = GATE_TRANSITION[0] < gates[k] < GATE_TRANSITION[1]
-        jumped = abs(gates[k] - gates[fresh_steps[-1]]) > GATE_JUMP
-        if changing or jumped or k - fresh_steps[-1] >= RELINEARIZE_EVERY:
-            fresh_steps.append(k)
-    return fresh_steps
+#torch.compile for the rollout step (CPU model) and the horizon Jacobians (GPU model). Each compiles on its first
+#call, about a minute each, so the first MPC step is slow; after that both run as fused graphs. The first compiled
+#call is checked against the uncompiled version and switched off if they differ.
+COMPILE_MODEL = True
 
 #Number of CPU cores to use: what Slurm gave this job on Roar, or every core on a normal PC
 NUM_CORES = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count()))
@@ -146,6 +133,12 @@ if device.type == "cuda":
 else:
     model_cpu = model
 
+if COMPILE_MODEL:
+    model.enable_compile()
+    if model_cpu is not model:
+        model_cpu.enable_compile()
+        torch.set_num_threads(1)    #the compiled rollout is ~3x faster on one thread than on four
+
 #Pulls out the contact model parameters from the trained GNN to be used in the MPC controller for the contact determination
 d0, tau = model.model.contact_d0, model.model.contact_tau
 
@@ -200,9 +193,9 @@ settings = dict(
                  angular_velocity=ANG_VEL_WEIGHT, normal_force=NORMAL_FORCE_WEIGHT,
                  input_tolerance=MPC_controller.INPUT_TOLERANCE, yaw_input_factor=MPC_controller.YAW_INPUT_FACTOR,
                  input_change=INPUT_CHANGE_WEIGHT, push_margin=MPC_controller.PUSH_MARGIN,
-                 motor_tau=MPC_controller.MOTOR_TAU),
+                 motor_tau=MPC_controller.MOTOR_TAU, terminal_weight=MPC_controller.TERMINAL_WEIGHT),
     slack_weights=dict(contact_distance=SLACK_WEIGHT_CONTACT_DISTANCE, approach=SLACK_WEIGHT_APPROACH),
-    relinearization=dict(every=RELINEARIZE_EVERY, gate_transition=GATE_TRANSITION, gate_jump=GATE_JUMP),
+    compile_model=COMPILE_MODEL,
     limits=dict(motor_min=MOTOR_MIN, motor_max=MOTOR_MAX, motor_change=MOTOR_CHANGE_LIM,
                 trust_region=INPUT_TRUST_REGION, contact_max_dist=CONTACT_MAX_DIST,
                 rotor_min_dist=ROTOR_MIN_DIST, roll_lim=ROLL_LIM, pitch_lim=PITCH_LIM),
@@ -329,20 +322,11 @@ for time_step in t:
                                                             with_outputs=True)    # (N+1, 19), (N, 17)
         rollout_time = timer(device) - section_start
 
-        #Picks the horizon steps that get fresh Jacobians, from the MPC contact gate along the nominal trajectory
-        gates = to_np(torch.sigmoid((MPC_GATE_D0 - nominal_outputs[:, 12]) / MPC_GATE_TAU))
-        fresh_steps = relinearization_steps(gates)
-
-        #Linearizes only those steps at once (on the GPU: one batched Jacobian)
+        #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian)
         section_start = timer(device)
-        A_fresh, B_fresh, C_fresh, D_fresh, _, _ = model.linearize_horizon(
-            nominal_states[fresh_steps].to(device), torch_inputs[fresh_steps].to(device), MPC_dt_multiple)
+        A_all, B_all, C_all, D_all, _, _ = model.linearize_horizon(
+            nominal_states[:-1].to(device), torch_inputs.to(device), MPC_dt_multiple)
         linearize_time = timer(device) - section_start
-
-        #Every horizon step uses the Jacobians of the latest fresh step at or before it
-        hold = np.searchsorted(fresh_steps, np.arange(Horizon_length), side="right") - 1
-        A_all, B_all = to_np(A_fresh)[hold], to_np(B_fresh)[hold]
-        C_all, D_all = to_np(C_fresh)[hold], to_np(D_fresh)[hold]
 
         #Output rows for the final state of the horizon (on the CPU, no GNN involved)
         section_start = timer(device)
@@ -355,7 +339,7 @@ for time_step in t:
         D_list = list(to_np(D_all))
         nom_states = list(to_np(nominal_states))
         nom_outputs = list(to_np(nominal_outputs)) + [to_np(output_last)]
-        print(f"  rollout: {rollout_time:.3f} s | linearize ({len(fresh_steps)}/{Horizon_length} steps): {linearize_time:.3f} s | "
+        print(f"  rollout: {rollout_time:.3f} s | linearize: {linearize_time:.3f} s | "
               f"last-step outputs + copy to numpy: {timer(device) - section_start:.3f} s")
 
         #Find where the nominal rollout first goes non-finite (if it does)
