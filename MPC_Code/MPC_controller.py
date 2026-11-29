@@ -6,6 +6,7 @@ import gurobipy as gp
 from gurobipy import GRB
 import numpy as np
 import scipy.sparse as sp
+from scipy.linalg import solve_discrete_are
 
 from utilities import quat_error_map, to_np, calculate_contact_gate, timer, quat_to_rot_matrix_np
 
@@ -48,6 +49,12 @@ PROXIMAL_WEIGHT        = 1 / 20**2     # 20 rad/s away from the nominal plan
 #solver's coordinates change. False gives the original formulation exactly.
 PRESTABILIZE = True
 
+#Terminal cost: an LQR cost-to-go on the error at the end of the horizon, standing in for everything after step N,
+#so a short horizon still sees where its last state is heading. P solves the discrete algebraic Riccati equation for
+#the last step's linearization (A_{N-1}, B_{N-1}) with the same weights as the pre-stabilizing gains: it's the cost of
+#steering the terminal error to zero with LQR from there. See terminal_error for what the error is. 0 turns it off.
+TERMINAL_WEIGHT = 1.0
+
 #L1 (exact penalty) slacks: cost = weight * violation. Above a threshold weight the constraint holds exactly whenever
 #it can, so these only need to be "big enough": 100 / tolerance makes one tolerance of violation cost as much as
 #100 steps of being one tolerance off in a tracking cost. Contact distance is kept weak on purpose: enforced
@@ -87,8 +94,9 @@ CATCH_UP_TIME   = 0.5          # s, the wanted speed includes closing the in-pla
 
 #Motor lag: each rotor's thrust follows its command through a first-order lag with this time constant (as in MuJoCo).
 #The QP's decisions are the commands; the model takes the effective (lagged) rotor speed over each step, which is a
-#weighted sum of the current command and the earlier ones, so the lag adds no QP states. Keep it equal to the
-#simulator's motor_tau (the run file passes this value to the simulator). 0 turns the lag off.
+#weighted sum of the current command and the earlier ones. mpc_control writes that sum out (motor_map); the batched
+#builder keeps the lag as a recursion with its own QP variables (motor_lag_rows), which is the same math but keeps the
+#QP sparse. Keep it equal to the simulator's motor_tau (the run file passes this value to the simulator). 0 turns the lag off.
 MOTOR_TAU = 0.025 # s
 
 
@@ -199,6 +207,28 @@ def motor_map(commands, speed_squared, dt):
     return effective, drop_small(matrix)
 
 
+def motor_lag_rows(commands, speed_squared, dt, scale):
+    #The motor lag as a recursion for the QP, linearized about these commands (N, 4), from the squared speeds now (4,).
+    #z_k is the deviation of the lag state (the squared speed at the start of step k), divided by scale (4,) so it's
+    #in rad/s like the commands and the QP coefficients stay near 1:
+    #   z_0 = 0,   z_{k+1} = end z_k + z_from_u_k du_k,   d_omega_k = omega_from_u_k du_k + omega_from_z_k z_k
+    #Unrolled, this is exactly motor_map's matrix, but each step only involves its own du_k and z_k.
+    #Returns the effective speeds (N, 4) and the per-step, per-rotor coefficients (each (N, 4)).
+    commands = np.asarray(commands, dtype=float)
+    end, average = motor_lag_factors(dt)
+    effective = np.zeros_like(commands)
+    for k in range(len(commands)):
+        effective[k], speed_squared = motor_step(speed_squared, commands[k], dt)
+
+    #omega^2 = (1 - average) u^2 + average s  ->  d_omega = (1 - average) u / omega du + average / (2 omega) ds
+    #s_next = (1 - end) u^2 + end s           ->  ds_next = (1 - end) 2 u du + end ds,   with ds = scale z
+    effective_safe = np.maximum(effective, 1.0)
+    omega_from_u = (1.0 - average) * commands / effective_safe
+    omega_from_z = average * scale / (2.0 * effective_safe)
+    z_from_u = (1.0 - end) * 2.0 * commands / scale
+    return effective, omega_from_u, omega_from_z, z_from_u
+
+
 #Zeroes Jacobian entries that are float32 round-off: anything under JACOBIAN_ZERO times the largest entry in its row.
 #The autograd Jacobians come out of float32 math, so entries around 1e-11 to 1e-13 are noise, but they stretch the
 #QP's coefficient range across ~17 orders of magnitude, which is what Gurobi's numerical trouble comes from.
@@ -259,12 +289,15 @@ def horizon_growth(A, label="A"):
 #tolerances (history states get a token weight); the input weight is the input change weight, so the gains stay
 #moderate. 50 small 4x4 solves, a few ms. An unstable mode the inputs can't reach stays in the closed-loop
 #growth that the numeric_trouble log line reports.
-def prestabilizing_gains(A, B):
+def riccati_weights(nu):
     state_weights = np.concatenate([np.full(3, POSITION_WEIGHT), np.full(3, VELOCITY_WEIGHT),
                                     np.full(3, ROD_PITCH_WEIGHT), np.full(3, ANG_VEL_WEIGHT),
                                     np.full(6, 1e-6)])
-    Q = np.diag(state_weights)
-    R = INPUT_CHANGE_WEIGHT * np.eye(B[0].shape[1])
+    return np.diag(state_weights), INPUT_CHANGE_WEIGHT * np.eye(nu)
+
+
+def prestabilizing_gains(A, B):
+    Q, R = riccati_weights(B[0].shape[1])
     P = Q.copy()
     gains = [None] * len(A)
     for k in reversed(range(len(A))):
@@ -273,6 +306,47 @@ def prestabilizing_gains(A, B):
         P = Q + A[k].T @ P @ (A[k] + B[k] @ K)
         P = 0.5 * (P + P.T)
     return gains
+
+
+#Terminal cost factor L, with L^T L = TERMINAL_WEIGHT * P, so the terminal cost is ||L e||^2 (keeps the objective's
+#Q matrix the identity). P is the LQR cost-to-go for the last step's linearization. None if the Riccati equation has
+#no usable solution (an unstable mode the inputs can't reach, which can happen in contact): the step then runs
+#without a terminal cost, and the event log says so.
+def terminal_cost_factor(A_last, B_last):
+    Q, R = riccati_weights(B_last.shape[1])
+    try:
+        P = solve_discrete_are(A_last, B_last, Q, R)
+    except (np.linalg.LinAlgError, ValueError) as error:
+        log_event("terminal_cost_skipped", f"no Riccati solution ({error})")
+        return None
+    if not np.all(np.isfinite(P)):
+        log_event("terminal_cost_skipped", "Riccati solution is not finite")
+        return None
+    eigenvalues, vectors = np.linalg.eigh(0.5 * (P + P.T))
+    keep = eigenvalues > 1e-12 * eigenvalues.max()
+    return np.sqrt(TERMINAL_WEIGHT * eigenvalues[keep])[:, None] * vectors[:, keep].T
+
+
+#The error at step N for the terminal cost, as e = c + S dx_N in the 18-number error state:
+#   position: COM against the pad reference moved to the COM with the nominal attitude (p_ref - R pad_offset)
+#   velocity: COM against the pad reference velocity
+#   attitude: against the nominal plan's attitude (no attitude reference exists), so only changes to it cost
+#   angular velocity: against zero;   history: changes only (their weight is a token)
+#In contact (sigma), the wall-normal position and velocity are dropped, like in the tracking costs.
+def terminal_error(nominal_state, reference_trajectory, sigma, n, pad_offset, N):
+    x = nominal_state[N]
+    R = quat_to_rot_matrix_np(x[6:10])
+    projection = np.eye(3) - sigma * np.outer(n, n)
+    com_reference = reference_trajectory["pad_position"][N] - R @ np.asarray(pad_offset, dtype=float)
+
+    S = np.eye(STATE_SIZE - 1)
+    S[0:3, 0:3] = projection
+    S[3:6, 3:6] = projection
+    c = np.zeros(STATE_SIZE - 1)
+    c[0:3] = projection @ (x[0:3] - com_reference)
+    c[3:6] = projection @ (x[3:6] - reference_trajectory["pad_velocity"][N])
+    c[9:12] = x[10:13]
+    return S, c
 
 
 #Solves the QP once, with no retry. On numerical trouble (status 12), logs the model's coefficient ranges, which show
@@ -619,6 +693,14 @@ def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_
 
 
 
+    #Terminal cost on the error at the end of the horizon
+    if TERMINAL_WEIGHT > 0:
+        L = terminal_cost_factor(A[horizon_length - 1], B[horizon_length - 1])
+        if L is not None:
+            S, c = terminal_error(nominal_state, reference_trajectory, sigma_all[horizon_length],
+                                  np.asarray(wall_normal_vector, dtype=float), model_params["pad_offset"], horizon_length)
+            cost += squared_error(mpc, L @ S @ dx[horizon_length] + L @ c, len(L))
+
     #Sets the objective as minimizing the total cost
     mpc.setObjective(cost, GRB.MINIMIZE)
 
@@ -649,8 +731,10 @@ def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_
 #
 #Stacked variables:
 #   dx: (N+1)*18 numbers  [dx_0, dx_1, ..., dx_N]
-#   du:  N*4     numbers  [du_0, du_1, ..., du_{N-1}]
-#Stacked outputs (17 per step, k = 0..N):   y = y_nominal + C_big @ dx + D_big @ du   (D_big includes the motor map)
+#   du:  N*4     numbers  [du_0, du_1, ..., du_{N-1}]   (v when pre-stabilized: du = K dx + v)
+#   z:   N*4     numbers  [z_0, ..., z_{N-1}]           the motor lag state (motor_lag_rows), z_0 = 0
+#Stacked outputs (17 per step, k = 0..N):   y = y_nominal + C_big @ dx + D_big @ d_omega,
+#with the effective rotor speed change d_omega = omega_u @ du + omega_z @ z
 
 
 #Empty (N*nu, (N+1)*nx) matrix: the dx part of a row that only involves the inputs
@@ -660,10 +744,13 @@ def zeros_dx_(N, nx, nu):
 
 #Sum of weight * (Mx @ dx + Mu @ du + c)^2 over every row, through one error variable per row.
 #Each row is scaled by sqrt(weight) so the objective's Q matrix stays the identity (always convex).
-def stacked_squared_error(mpc, weights, Mx, dx, Mu, du, c):
+def stacked_squared_error(mpc, weights, Mx, dx, Mu, du, c, Mz=None, z=None):
     scale = sp.diags(np.sqrt(weights))
     error = mpc.addMVar(len(c), lb=-GRB.INFINITY)
-    mpc.addConstr(error == drop_small(scale @ Mx) @ dx + drop_small(scale @ Mu) @ du + scale @ c)
+    expression = drop_small(scale @ Mx) @ dx + drop_small(scale @ Mu) @ du + scale @ c
+    if Mz is not None:
+        expression = expression + drop_small(scale @ Mz) @ z
+    mpc.addConstr(error == expression)
     return error @ error
 
 
@@ -706,14 +793,24 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     # ---------------- Stacked linear model ----------------
 
-    #Motor lag: the model's input is the effective rotor speed, d(effective) = M d(command), so every place the
-    #model's input enters (B, D, and the push) is multiplied by M; the input costs and limits stay on the commands
-    effective_input, motor_matrix = motor_map(nominal_input[:N], motor_speed_squared, model_params["dt"])
+    #Motor lag: the model's input is the effective rotor speed, d_omega = omega_u @ du + omega_z @ z (motor_lag_rows).
+    #Every place the model's input enters (B, D, and the push) acts on d_omega; the input costs and limits stay on
+    #the commands. lag_scale (2 x hover speed) keeps z in rad/s.
+    lag_scale = 2.0 * np.maximum(hover_thrust_values, 1.0)
+    effective_input, omega_from_u, omega_from_z, z_from_u = motor_lag_rows(
+        nominal_input[:N], motor_speed_squared, model_params["dt"], lag_scale)
+    lag_end, _ = motor_lag_factors(model_params["dt"])
+    omega_u = sp.diags(omega_from_u.ravel(), format="csr")
+    omega_z = sp.diags(omega_from_z.ravel(), format="csr")
+
+    def through_lag(M_omega):
+        #(Mu, Mz) for M_omega @ d_omega: the same rows, split onto du and z
+        return (M_omega @ omega_u).tocsr(), (M_omega @ omega_z).tocsr()
 
     #Outputs at every step k = 0..N. The last step has no input, so its D block is zeros.
     C_big = sp.block_diag(C[:N + 1], format="csr")                                          # ((N+1)*17, (N+1)*18)
-    D_big = sp.vstack([sp.block_diag(D[:N]), sp.csr_matrix((ny, N * nu))], format="csr")     # ((N+1)*17, N*4)
-    D_big = (D_big @ motor_matrix).tocsr()
+    D_big = sp.vstack([sp.block_diag(D[:N]), sp.csr_matrix((ny, N * nu))], format="csr")     # ((N+1)*17, N*4), on d_omega
+    D_u, D_z = through_lag(D_big)
     y_nominal = np.concatenate(nominal_output[:N + 1])                                       # ((N+1)*17,)
 
     def output_rows(output_indices, steps):
@@ -757,15 +854,18 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         Mu = sp.csr_matrix(Mu)
         return (sp.csr_matrix(Mx) + Mu @ K_big).tocsr(), Mu
 
-    def linear(Mx, Mu):
-        #The linear expression Mx @ dx + Mu @ du, in terms of dx and v
+    def linear(Mx, Mu, Mz=None):
+        #The linear expression Mx @ dx + Mu @ du (+ Mz @ z), in terms of dx, v (and z)
         Mx, Mu = fold(Mx, Mu)
-        return drop_small(Mx) @ dx + drop_small(Mu) @ v
+        expression = drop_small(Mx) @ dx + drop_small(Mu) @ v
+        if Mz is not None:
+            expression = expression + drop_small(Mz) @ z
+        return expression
 
-    def cost_rows(weights, Mx, Mu, c):
-        #stacked_squared_error for Mx @ dx + Mu @ du + c, in terms of dx and v
+    def cost_rows(weights, Mx, Mu, c, Mz=None):
+        #stacked_squared_error for Mx @ dx + Mu @ du (+ Mz @ z) + c, in terms of dx, v (and z)
         Mx, Mu = fold(Mx, Mu)
-        return stacked_squared_error(mpc, weights, Mx, dx, Mu, v, c)
+        return stacked_squared_error(mpc, weights, Mx, dx, Mu, v, c, Mz, z)
 
     #Input bounds (motor limits and trust region): simple bounds on v when not pre-stabilized,
     #linear constraints on K dx + v when pre-stabilized
@@ -775,6 +875,9 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         mpc.addConstr(linear(zeros_dx_(N, nx, nu), sp.eye(N * nu)) <= du_upper)
     else:
         v = mpc.addMVar(N * nu, lb=du_lower, ub=du_upper, name="du")
+
+    #Motor lag state, one per rotor per step k = 0..N-1 (see motor_lag_rows)
+    z = mpc.addMVar(N * nu, lb=-GRB.INFINITY, name="motor_lag")
 
     #Slacks for the softened constraints, one per step k = 1..N
     slack_contact_distance = mpc.addMVar(N, lb=0, name="slack_contact_distance")
@@ -786,16 +889,24 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     # ---------------- Dynamics ----------------
 
-    #Initial state deviation is zero
+    #Initial state deviation is zero, and so is the motor lag state's (the motors' speeds now are known)
     mpc.addConstr(dx[:nx] == 0)
+    mpc.addConstr(z[:nu] == 0)
 
-    #dx_{k+1} = A_k dx_k + B_k du_k for every k, as one block equation:
+    #Motor lag recursion: z_{k+1} - end z_k - z_from_u_k du_k = 0 for k = 0..N-2
+    if N > 1:
+        lag_next = sp.eye((N - 1) * nu, N * nu, k=nu) - lag_end * sp.eye((N - 1) * nu, N * nu)
+        lag_input = -sp.eye((N - 1) * nu, N * nu) @ sp.diags(z_from_u.ravel())
+        mpc.addConstr(linear(zeros_dx((N - 1) * nu), lag_input, lag_next) == 0)
+
+    #dx_{k+1} = A_k dx_k + B_k d_omega_k for every k, as one block equation:
     #   [ -A_0  I              ]          [ -B_0             ]
-    #   [       -A_1  I        ] @ dx  +  [       -B_1       ] @ du  = 0
+    #   [       -A_1  I        ] @ dx  +  [       -B_1       ] @ d_omega  = 0
     #   [             ...  ... ]          [             ...  ]
     next_state = sp.kron(sp.eye(N, N + 1, k=1), sp.eye(nx))
     current_state = sp.hstack([sp.block_diag(A[:N]), sp.csr_matrix((N * nx, nx))])
-    mpc.addConstr(linear(next_state - current_state, -sp.block_diag(B[:N], format="csr") @ motor_matrix) == 0)
+    dynamics_u, dynamics_z = through_lag(-sp.block_diag(B[:N], format="csr"))
+    mpc.addConstr(linear(next_state - current_state, dynamics_u, dynamics_z) == 0)
 
 
     # ---------------- Input costs and constraints (k = 0..N-1) ----------------
@@ -825,8 +936,8 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #Normal force error whenever the pad is at the wall, over the whole trajectory (the reference
     #force is 0 outside the contact phase, so touching the wall when it shouldn't costs the same everywhere)
     rows = output_rows([0], range(N))
-    cost += cost_rows(NORMAL_FORCE_WEIGHT * contact_gate[:N], C_big[rows], D_big[rows],
-                      y_nominal[rows] - reference_trajectory["normal_force"][:N])
+    cost += cost_rows(NORMAL_FORCE_WEIGHT * contact_gate[:N], C_big[rows], D_u[rows],
+                      y_nominal[rows] - reference_trajectory["normal_force"][:N], D_z[rows])
 
     #Push to break the pad loose, at the steps where the pad should move faster than the plan has it moving
     push_rows = stuck_push_rows(nominal_state, effective_input, nominal_output, reference_trajectory,
@@ -838,11 +949,11 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         push_dx = sp.csr_matrix((np.concatenate([row[1].ravel() for row in push_rows]),
                                  (np.repeat(row_index, 3), [k * nx + 6 + j for k in steps for _ in range(2) for j in range(3)])),
                                 shape=(2 * len(steps), (N + 1) * nx))
-        push_du = sp.csr_matrix((np.concatenate([row[2].ravel() for row in push_rows]),
+        push_du, push_dz = through_lag(sp.csr_matrix((np.concatenate([row[2].ravel() for row in push_rows]),
                                  (np.repeat(row_index, nu), [k * nu + j for k in steps for _ in range(2) for j in range(nu)])),
-                                shape=(2 * len(steps), N * nu)) @ motor_matrix
+                                shape=(2 * len(steps), N * nu)))
         scales = np.repeat([row[4] for row in push_rows], 2)
-        cost += cost_rows(PUSH_WEIGHT * scales, push_dx, push_du, np.concatenate([row[3] for row in push_rows]))
+        cost += cost_rows(PUSH_WEIGHT * scales, push_dx, push_du, np.concatenate([row[3] for row in push_rows]), push_dz)
         print(f"  push active at {len(steps)} of {N} steps (mean scale {scales.mean():.2f})")
 
     #Pull the pad off the wall, at the steps where the reference releases (no contact, moving away) but the plan has
@@ -854,11 +965,11 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         pull_dx = sp.csr_matrix((np.concatenate([row[1] for row in pull_rows]),
                                  (np.repeat(row_index, 3), [k * nx + 6 + j for k in steps for j in range(3)])),
                                 shape=(len(steps), (N + 1) * nx))
-        pull_du = sp.csr_matrix((np.concatenate([row[2] for row in pull_rows]),
+        pull_du, pull_dz = through_lag(sp.csr_matrix((np.concatenate([row[2] for row in pull_rows]),
                                  (np.repeat(row_index, nu), [k * nu + j for k in steps for j in range(nu)])),
-                                shape=(len(steps), N * nu)) @ motor_matrix
+                                shape=(len(steps), N * nu)))
         scales = np.array([row[4] for row in pull_rows])
-        cost += cost_rows(PUSH_WEIGHT * scales, pull_dx, pull_du, np.array([row[3] for row in pull_rows]))
+        cost += cost_rows(PUSH_WEIGHT * scales, pull_dx, pull_du, np.array([row[3] for row in pull_rows]), pull_dz)
         print(f"  pull-off active at {len(steps)} of {N} steps")
 
 
@@ -872,15 +983,16 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
                                                   ([6, 7, 8], "pad_velocity", VELOCITY_WEIGHT)]:
         rows = output_rows(output_indices, later_steps)
         reference = reference_trajectory[reference_key][1:N + 1].reshape(-1)
-        cost += cost_rows(weight * np.ones(len(rows)), projection @ C_big[rows], projection @ D_big[rows],
-                          projection @ (y_nominal[rows] - reference))
+        cost += cost_rows(weight * np.ones(len(rows)), projection @ C_big[rows], projection @ D_u[rows],
+                          projection @ (y_nominal[rows] - reference), projection @ D_z[rows])
 
     #Rod orientation error: the rod direction's components along the wall (yaw) and up the wall (pitch),
     #both zero when the rod points straight into the wall
     rod_rows = output_rows([9, 10, 11], later_steps)
     rod_axes = sp.kron(sp.eye(N), np.vstack(wall_axes(n)), format="csr")          # 2 rows per step: yaw, pitch
     cost += cost_rows(np.tile([ROD_YAW_WEIGHT, ROD_PITCH_WEIGHT], N),
-                      rod_axes @ C_big[rod_rows], rod_axes @ D_big[rod_rows], rod_axes @ y_nominal[rod_rows])
+                      rod_axes @ C_big[rod_rows], rod_axes @ D_u[rod_rows], rod_axes @ y_nominal[rod_rows],
+                      rod_axes @ D_z[rod_rows])
 
     #Angular velocity (state entries 10:13, error-state entries 9:12)
     angular_velocity_entries = [k * nx + i for k in later_steps for i in range(9, 12)]
@@ -893,6 +1005,14 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     cost += SLACK_WEIGHT_CONTACT_DISTANCE * slack_contact_distance.sum()
     cost += SLACK_WEIGHT_APPROACH * slack_approach.sum()
 
+    #Terminal cost on the error at step N (see TERMINAL_WEIGHT)
+    if TERMINAL_WEIGHT > 0:
+        L = terminal_cost_factor(A[N - 1], B[N - 1])
+        if L is not None:
+            S, c = terminal_error(nominal_state, reference_trajectory, contact_sigma[N], n, model_params["pad_offset"], N)
+            last_state = sp.hstack([sp.csr_matrix((nx, N * nx)), sp.eye(nx)], format="csr")
+            cost += cost_rows(np.ones(len(L)), sp.csr_matrix(L @ S) @ last_state, zeros_du(len(L)), L @ c)
+
 
     # ---------------- Output constraints (k = 1..N) ----------------
 
@@ -902,12 +1022,12 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         rows = output_rows([12], contact_steps)
         select_slack = sp.csr_matrix((np.ones(len(contact_steps)), (np.arange(len(contact_steps)), [k - 1 for k in contact_steps])),
                                      shape=(len(contact_steps), N))
-        mpc.addConstr(linear(C_big[rows], D_big[rows]) - select_slack @ slack_contact_distance
+        mpc.addConstr(linear(C_big[rows], D_u[rows], D_z[rows]) - select_slack @ slack_contact_distance
                       <= CONTACT_MAX_DIST - y_nominal[rows])
 
     #Rotors at least ROTOR_MIN_DIST from the wall (hard)
     rows = output_rows([13, 14, 15, 16], later_steps)
-    mpc.addConstr(linear(C_big[rows], D_big[rows]) >= ROTOR_MIN_DIST - y_nominal[rows])
+    mpc.addConstr(linear(C_big[rows], D_u[rows], D_z[rows]) >= ROTOR_MIN_DIST - y_nominal[rows])
 
     #Approach speed limit: speed into the wall - gap / APPROACH_TIME <= TOUCH_SPEED, where
     #speed into the wall = -n . pad velocity (outputs 6:9) and gap = pad distance (output 12) - contact sphere radius
@@ -919,18 +1039,19 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         distance_rows = output_rows([12], approach_steps)
         into_wall = sp.kron(sp.eye(m), -n[None, :], format="csr")
         approach_dx = drop_small(into_wall @ C_big[velocity_rows] - C_big[distance_rows] / APPROACH_TIME)
-        approach_du = drop_small(into_wall @ D_big[velocity_rows] - D_big[distance_rows] / APPROACH_TIME)
+        approach_du = drop_small(into_wall @ D_u[velocity_rows] - D_u[distance_rows] / APPROACH_TIME)
+        approach_dz = drop_small(into_wall @ D_z[velocity_rows] - D_z[distance_rows] / APPROACH_TIME)
         approach_nominal = (into_wall @ y_nominal[velocity_rows]
                             - (y_nominal[distance_rows] - model_params["contact_radius"]) / APPROACH_TIME)
         select_slack = sp.csr_matrix((np.ones(m), (np.arange(m), [k - 1 for k in approach_steps])), shape=(m, N))
-        mpc.addConstr(linear(approach_dx, approach_du) - select_slack @ slack_approach
+        mpc.addConstr(linear(approach_dx, approach_du, approach_dz) - select_slack @ slack_approach
                       <= TOUCH_SPEED - approach_nominal)
 
     #Roll and pitch limits (hard)
     for output_index, limit in [(1, ROLL_LIM), (2, PITCH_LIM)]:
         rows = output_rows([output_index], later_steps)
-        mpc.addConstr(linear(C_big[rows], D_big[rows]) <= limit - y_nominal[rows])
-        mpc.addConstr(linear(C_big[rows], D_big[rows]) >= -limit - y_nominal[rows])
+        mpc.addConstr(linear(C_big[rows], D_u[rows], D_z[rows]) <= limit - y_nominal[rows])
+        mpc.addConstr(linear(C_big[rows], D_u[rows], D_z[rows]) >= -limit - y_nominal[rows])
 
 
     # ---------------- Solve ----------------
@@ -965,5 +1086,5 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         return input_sequence
 
     #The outputs the QP planned on with those inputs
-    planned_outputs = (y_nominal + C_big @ dx.X + D_big @ du_value).reshape(N + 1, ny)
+    planned_outputs = (y_nominal + C_big @ dx.X + D_big @ (omega_u @ du_value + omega_z @ z.X)).reshape(N + 1, ny)
     return input_sequence, planned_outputs
