@@ -4,8 +4,8 @@ Final results table for the report: every run folder given, grouped by trajector
 Per run (all over the phase where the reference wants contact, unless noted):
     pad RMS / max   in-plane pad position error vs the reference (mm)
     force RMS       MuJoCo normal force vs the reference force (N)
-    contact         share of the contact phase the pad is touching the wall (%)
-    touch delay     first touch minus the start of the reference's contact phase (s)
+    contact         share of the time the reference asks for force that the pad is touching the wall (%)
+    touch delay     first touch minus the start of the reference force ramp (s)
     release delay   time after the contact phase ends until the pad leaves the wall for good (s)
     solver          failed solves / numeric retries / suboptimal solves, from events.csv
 
@@ -79,11 +79,13 @@ def run_metrics(run_folder):
     pad_error = 1000 * np.linalg.norm(error, axis=1)
 
     touching = force > CONTACT_FORCE
-    contact_start = times[ref_contact][0]
     contact_end = times[ref_contact][-1]
 
-    #Touch delay: first touch relative to the start of the contact phase (negative = early)
-    touch_delay = times[touching][0] - contact_start if touching.any() else np.nan
+    #Touch delay: first touch relative to the start of the force ramp (negative = early). The contact flag turns on
+    #at 0 N for the touch-wall segment, so the flag start isn't when the reference first asks for force.
+    force_phase = ref_contact & (ref_force > CONTACT_FORCE)
+    ramp_start = times[force_phase][0]
+    touch_delay = times[touching][0] - ramp_start if touching.any() else np.nan
 
     #Release: pad off the wall from some point after the contact phase until the end of the run
     after = times > contact_end
@@ -106,7 +108,7 @@ def run_metrics(run_folder):
         pad_rms=float(np.sqrt(np.mean(pad_error[ref_contact] ** 2))),
         pad_max=float(pad_error[ref_contact].max()),
         force_rms=float(np.sqrt(np.mean((force[ref_contact] - ref_force[ref_contact]) ** 2))),
-        contact=100 * float(touching[ref_contact].mean()),
+        contact=100 * float(touching[force_phase].mean()),
         touch_delay=float(touch_delay),
         release_delay=float(release_delay),
         failed=sum(e in ("solve_failed", "solver_error") for e in events),
