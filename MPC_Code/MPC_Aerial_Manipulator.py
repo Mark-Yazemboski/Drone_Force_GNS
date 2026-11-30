@@ -50,7 +50,10 @@ CONTACT_CUTOFF_GAP = 0.001
 #torch.compile for the rollout step (CPU model) and the horizon Jacobians (GPU model). Each compiles on its first
 #call, about a minute each, so the first MPC step is slow; after that both run as fused graphs. The first compiled
 #call is checked against the uncompiled version and switched off if they differ.
-COMPILE_MODEL = True
+COMPILE_ROLLOUT = True
+COMPILE_JACOBIANS = False
+#"default" = compiled kernels only; "reduce-overhead" = also CUDA graphs (gave wrong A and C on the GPU)
+JACOBIAN_COMPILE_MODE = "default"
 
 #Number of CPU cores to use: what Slurm gave this job on Roar, or every core on a normal PC
 NUM_CORES = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count()))
@@ -131,11 +134,13 @@ if device.type == "cuda":
 else:
     model_cpu = model
 
-if COMPILE_MODEL:
-    model.enable_compile()
+#The rollout runs on model_cpu and the Jacobians on model (the same object when there's no GPU)
+if COMPILE_ROLLOUT:
+    model_cpu.enable_compile(rollout=True, jacobians=False)
     if model_cpu is not model:
-        model_cpu.enable_compile()
         torch.set_num_threads(1)    #the compiled rollout is ~3x faster on one thread than on four
+if COMPILE_JACOBIANS:
+    model.enable_compile(rollout=False, jacobians=True, jacobian_mode=JACOBIAN_COMPILE_MODE)
 
 #Pulls out the contact model parameters from the trained GNN to be used in the MPC controller for the contact determination
 d0, tau = model.model.contact_d0, model.model.contact_tau
@@ -197,7 +202,9 @@ settings = dict(
                  input_rate_tolerance=INPUT_RATE_TOLERANCE, push_margin=MPC_controller.PUSH_MARGIN,
                  motor_tau=MPC_controller.MOTOR_TAU, terminal_weight=MPC_controller.TERMINAL_WEIGHT),
     slack_weights=dict(contact_distance=SLACK_WEIGHT_CONTACT_DISTANCE, approach=SLACK_WEIGHT_APPROACH),
-    compile_model=COMPILE_MODEL,
+    compile_rollout=COMPILE_ROLLOUT,
+    compile_jacobians=COMPILE_JACOBIANS,
+    jacobian_compile_mode=JACOBIAN_COMPILE_MODE,
     limits=dict(motor_min=MOTOR_MIN, motor_max=MOTOR_MAX, motor_rate=MOTOR_RATE_LIM,
                 trust_region=INPUT_TRUST_REGION, contact_max_dist=CONTACT_MAX_DIST,
                 rotor_min_dist=ROTOR_MIN_DIST, roll_lim=ROLL_LIM, pitch_lim=PITCH_LIM),

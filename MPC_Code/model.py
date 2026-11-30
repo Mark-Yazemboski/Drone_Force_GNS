@@ -75,15 +75,16 @@ class Drone_Dynamics:
         self.I_body_inv = torch.linalg.inv(self.I_body)
 
 
-    def enable_compile(self):
+    def enable_compile(self, rollout=True, jacobians=True, jacobian_mode="default"):
         #Compiles the two hot paths with torch.compile: the rollout step and the horizon Jacobians. Each compiles on its
         #first call (about a minute each), then runs as one fused graph instead of hundreds of small ops; both trace
-        #as a single graph with no breaks. On the GPU, the Jacobians also use CUDA graphs (mode="reduce-overhead"),
-        #which removes the per-kernel launch overhead; that needs the same shapes every call, which the fixed horizon
-        #gives. The first compiled call of each is checked against the uncompiled version (check_compiled).
-        self._compiled_step = torch.compile(self.rollout_step, dynamic=False)
-        mode = "reduce-overhead" if self.device.type == "cuda" else "default"
-        self._compiled_jacobians = torch.compile(self.horizon_jacobians, dynamic=False, mode=mode)
+        #as a single graph with no breaks. jacobian_mode="reduce-overhead" adds CUDA graphs on the GPU (removes the
+        #per-kernel launch overhead), but gave wrong state Jacobians on the GPU; "default" is plain compiled kernels.
+        #The first compiled call of each is checked against the uncompiled version (check_compiled).
+        if rollout:
+            self._compiled_step = torch.compile(self.rollout_step, dynamic=False)
+        if jacobians:
+            self._compiled_jacobians = torch.compile(self.horizon_jacobians, dynamic=False, mode=jacobian_mode)
 
     def check_compiled(self, name, compiled_result, reference_result):
         #Once per compiled function: the largest difference from the uncompiled result, relative to each tensor's size.
