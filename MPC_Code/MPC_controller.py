@@ -13,7 +13,9 @@ from utilities import quat_error_map, to_np, calculate_contact_gate, timer, quat
 
 MOTOR_MIN = 0.0 #Rad/s
 MOTOR_MAX = 1000.0 #Rad/s
-MOTOR_CHANGE_LIM = 100.0 #Rad/s per control step
+#Limits and tolerances on how fast the commands change are per SECOND, so they hold for any MPC timestep;
+#motor_change_limit(dt) and input_change_weight(dt) turn them into per-step values.
+MOTOR_RATE_LIM = 10000.0 #Rad/s per second the commands may change (100 rad/s per 10 ms step)
 
 CONTACT_MAX_DIST = 0.005 # meters
 ROTOR_MIN_DIST = 0.05 # meters
@@ -36,7 +38,7 @@ NORMAL_FORCE_WEIGHT    = 1 / 0.3**2    # 0.3 N
 #yaw only gets the small k_m/k_f lever, so at 1 a useful yaw moment costs far more than a roll or pitch moment.
 INPUT_TOLERANCE        = 100.0         # rad/s per rotor from hover
 YAW_INPUT_FACTOR       = 3.0           # 3 makes a yaw moment 3x as large cost the same
-INPUT_CHANGE_WEIGHT    = 1 / 20**2     # 20 rad/s per step
+INPUT_RATE_TOLERANCE   = 2000.0        # rad/s per second of command change (20 rad/s per 10 ms step)
 
 #Proximal term: penalizes du, the change from the nominal (shifted) plan, not the input itself. It adds curvature in
 #input directions the other costs barely see (stuck contact, where the stiff force rows dominate everything else),
@@ -67,7 +69,7 @@ SLACK_WEIGHT_APPROACH = 100 / 0.02           # per m/s over the approach speed l
 #so it slows down as it closes in and touches at about TOUCH_SPEED. Far from the wall the limit is loose.
 #It applies only at steps where the planned pad isn't touching (contact gate < 0.5, from the pad distance, not the
 #contact flag): once touching, the wall stops the motion and the force cost takes over.
-APPROACH_TIME = 0.1             # s, about the time to close the remaining gap at the allowed speed
+APPROACH_TIME = 0.2             # s, about the time to close the remaining gap at the allowed speed
 TOUCH_SPEED   = 0.02            # m/s, allowed speed into the wall at contact
 
 INPUT_TRUST_REGION = 100.0 # Rad/s per control step
@@ -98,6 +100,14 @@ CATCH_UP_TIME   = 0.5          # s, the wanted speed includes closing the in-pla
 #builder keeps the lag as a recursion with its own QP variables (motor_lag_rows), which is the same math but keeps the
 #QP sparse. Keep it equal to the simulator's motor_tau (the run file passes this value to the simulator). 0 turns the lag off.
 MOTOR_TAU = 0.025 # s
+
+
+#Per-step versions of the per-second rate settings, for an MPC step of dt seconds
+def motor_change_limit(dt):
+    return MOTOR_RATE_LIM * dt
+
+def input_change_weight(dt):
+    return 1 / (INPUT_RATE_TOLERANCE * dt) ** 2
 
 
 #Sets the state and input sizes for the MPC controller
@@ -289,15 +299,15 @@ def horizon_growth(A, label="A"):
 #tolerances (history states get a token weight); the input weight is the input change weight, so the gains stay
 #moderate. 50 small 4x4 solves, a few ms. An unstable mode the inputs can't reach stays in the closed-loop
 #growth that the numeric_trouble log line reports.
-def riccati_weights(nu):
+def riccati_weights(nu, dt):
     state_weights = np.concatenate([np.full(3, POSITION_WEIGHT), np.full(3, VELOCITY_WEIGHT),
                                     np.full(3, ROD_PITCH_WEIGHT), np.full(3, ANG_VEL_WEIGHT),
                                     np.full(6, 1e-6)])
-    return np.diag(state_weights), INPUT_CHANGE_WEIGHT * np.eye(nu)
+    return np.diag(state_weights), input_change_weight(dt) * np.eye(nu)
 
 
-def prestabilizing_gains(A, B):
-    Q, R = riccati_weights(B[0].shape[1])
+def prestabilizing_gains(A, B, dt):
+    Q, R = riccati_weights(B[0].shape[1], dt)
     P = Q.copy()
     gains = [None] * len(A)
     for k in reversed(range(len(A))):
@@ -312,8 +322,8 @@ def prestabilizing_gains(A, B):
 #Q matrix the identity). P is the LQR cost-to-go for the last step's linearization. None if the Riccati equation has
 #no usable solution (an unstable mode the inputs can't reach, which can happen in contact): the step then runs
 #without a terminal cost, and the event log says so.
-def terminal_cost_factor(A_last, B_last):
-    Q, R = riccati_weights(B_last.shape[1])
+def terminal_cost_factor(A_last, B_last, dt):
+    Q, R = riccati_weights(B_last.shape[1], dt)
     try:
         P = solve_discrete_are(A_last, B_last, Q, R)
     except (np.linalg.LinAlgError, ValueError) as error:
@@ -620,7 +630,7 @@ def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_
             if PROXIMAL_WEIGHT > 0:
                 cost += PROXIMAL_WEIGHT * squared_error(mpc, du[k], 4)
             #Input change cost
-            cost += INPUT_CHANGE_WEIGHT * squared_error(mpc, linearized_input - previous_lin_input, 4)
+            cost += input_change_weight(model_params["dt"]) * squared_error(mpc, linearized_input - previous_lin_input, 4)
             #Normal force error cost
             #Normal force error whenever the pad is at the wall, over the whole trajectory (the reference
             #force is 0 outside the contact phase, so touching the wall when it shouldn't costs the same everywhere)
@@ -635,8 +645,8 @@ def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_
                 cost += scale * PUSH_WEIGHT * squared_error(mpc, g_theta[None] @ dx[k][6:9] + g_u[None] @ effective_du[k] + constant, 1)
 
             #Adds the constraints related to motor change limits for each rotor
-            mpc.addConstr(linearized_input - previous_lin_input <= MOTOR_CHANGE_LIM)
-            mpc.addConstr(linearized_input - previous_lin_input >= -MOTOR_CHANGE_LIM)
+            mpc.addConstr(linearized_input - previous_lin_input <= motor_change_limit(model_params["dt"]))
+            mpc.addConstr(linearized_input - previous_lin_input >= -motor_change_limit(model_params["dt"]))
 
 
         #All terms related to the state, output, and input linearization, and use k = 1 .. N
@@ -695,7 +705,7 @@ def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_
 
     #Terminal cost on the error at the end of the horizon
     if TERMINAL_WEIGHT > 0:
-        L = terminal_cost_factor(A[horizon_length - 1], B[horizon_length - 1])
+        L = terminal_cost_factor(A[horizon_length - 1], B[horizon_length - 1], model_params["dt"])
         if L is not None:
             S, c = terminal_error(nominal_state, reference_trajectory, sigma_all[horizon_length],
                                   np.asarray(wall_normal_vector, dtype=float), model_params["pad_offset"], horizon_length)
@@ -847,7 +857,7 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #change the solver's coordinates, not which plans are feasible or optimal.
     #Every cost and constraint written as Mx @ dx + Mu @ du becomes (Mx + Mu K_big) @ dx + Mu @ v.
     prestabilized = PRESTABILIZE
-    gains = prestabilizing_gains(A[:N], B[:N]) if prestabilized else [np.zeros((nu, nx))] * N
+    gains = prestabilizing_gains(A[:N], B[:N], model_params["dt"]) if prestabilized else [np.zeros((nu, nx))] * N
     K_big = sp.hstack([sp.block_diag(gains), sp.csr_matrix((N * nu, nx))], format="csr")
 
     def fold(Mx, Mu):
@@ -922,12 +932,13 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
                           np.zeros(N * nu))
 
     #Input change from one step to the next (step 0 is compared with the input applied right now).
-    #The variable is the change scaled by sqrt(INPUT_CHANGE_WEIGHT) (so its square is the cost directly),
+    #The variable is the change scaled by sqrt(input_change_weight) (so its square is the cost directly),
     #and the motor change limit, scaled the same way, is its bound.
     previous_nominal_input = np.concatenate([input_vector_current, nominal_input_flat[:-nu]])
     input_difference = sp.eye(N * nu) - sp.eye(N * nu, k=-nu)
-    change_scale = np.sqrt(INPUT_CHANGE_WEIGHT)
-    input_change = mpc.addMVar(N * nu, lb=-change_scale * MOTOR_CHANGE_LIM, ub=change_scale * MOTOR_CHANGE_LIM,
+    change_scale = np.sqrt(input_change_weight(model_params["dt"]))
+    change_limit = motor_change_limit(model_params["dt"])
+    input_change = mpc.addMVar(N * nu, lb=-change_scale * change_limit, ub=change_scale * change_limit,
                                name="input_change")
     mpc.addConstr(input_change == change_scale * (linear(zeros_dx(N * nu), input_difference)
                                                   + (nominal_input_flat - previous_nominal_input)))
@@ -1007,7 +1018,7 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     #Terminal cost on the error at step N (see TERMINAL_WEIGHT)
     if TERMINAL_WEIGHT > 0:
-        L = terminal_cost_factor(A[N - 1], B[N - 1])
+        L = terminal_cost_factor(A[N - 1], B[N - 1], model_params["dt"])
         if L is not None:
             S, c = terminal_error(nominal_state, reference_trajectory, contact_sigma[N], n, model_params["pad_offset"], N)
             last_state = sp.hstack([sp.csr_matrix((nx, N * nx)), sp.eye(nx)], format="csr")

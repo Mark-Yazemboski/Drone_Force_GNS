@@ -9,9 +9,9 @@ import os
 import json
 #The MPC itself, and its weights and limits (they live with the controller; imported here for settings.json)
 from MPC_controller import mpc_control, mpc_control_batched, STATE_SIZE, INPUT_SIZE, \
-    MOTOR_MIN, MOTOR_MAX, MOTOR_CHANGE_LIM, INPUT_TRUST_REGION, CONTACT_MAX_DIST, ROTOR_MIN_DIST, ROLL_LIM, PITCH_LIM, \
+    MOTOR_MIN, MOTOR_MAX, MOTOR_RATE_LIM, INPUT_TRUST_REGION, CONTACT_MAX_DIST, ROTOR_MIN_DIST, ROLL_LIM, PITCH_LIM, \
     POSITION_WEIGHT, VELOCITY_WEIGHT, ANG_VEL_WEIGHT, NORMAL_FORCE_WEIGHT, \
-    INPUT_CHANGE_WEIGHT, SLACK_WEIGHT_CONTACT_DISTANCE, SLACK_WEIGHT_APPROACH
+    INPUT_RATE_TOLERANCE, SLACK_WEIGHT_CONTACT_DISTANCE, SLACK_WEIGHT_APPROACH
 import warnings
 from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_map
 import MPC_controller
@@ -192,11 +192,11 @@ settings = dict(
                  rod_pitch=MPC_controller.ROD_PITCH_WEIGHT,
                  angular_velocity=ANG_VEL_WEIGHT, normal_force=NORMAL_FORCE_WEIGHT,
                  input_tolerance=MPC_controller.INPUT_TOLERANCE, yaw_input_factor=MPC_controller.YAW_INPUT_FACTOR,
-                 input_change=INPUT_CHANGE_WEIGHT, push_margin=MPC_controller.PUSH_MARGIN,
+                 input_rate_tolerance=INPUT_RATE_TOLERANCE, push_margin=MPC_controller.PUSH_MARGIN,
                  motor_tau=MPC_controller.MOTOR_TAU, terminal_weight=MPC_controller.TERMINAL_WEIGHT),
     slack_weights=dict(contact_distance=SLACK_WEIGHT_CONTACT_DISTANCE, approach=SLACK_WEIGHT_APPROACH),
     compile_model=COMPILE_MODEL,
-    limits=dict(motor_min=MOTOR_MIN, motor_max=MOTOR_MAX, motor_change=MOTOR_CHANGE_LIM,
+    limits=dict(motor_min=MOTOR_MIN, motor_max=MOTOR_MAX, motor_rate=MOTOR_RATE_LIM,
                 trust_region=INPUT_TRUST_REGION, contact_max_dist=CONTACT_MAX_DIST,
                 rotor_min_dist=ROTOR_MIN_DIST, roll_lim=ROLL_LIM, pitch_lim=PITCH_LIM),
     wind_vector=wind_vector.tolist(), wall_normal_vector=wall_normal_vector.tolist(),
