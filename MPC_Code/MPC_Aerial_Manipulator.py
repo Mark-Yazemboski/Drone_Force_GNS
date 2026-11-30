@@ -92,8 +92,6 @@ def save_run_data(steps_done):
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # device = torch.device("cpu")
 
-#Sets the dt of the simulation our controller will be running inside
-simulation_dt = 0.01
 
 
 #-------------------- GENERATE REFERENCE TRAJECTORY ---------------------------------------------
@@ -179,6 +177,10 @@ state_vector_current = sim.reset(trajectory_generator.initial_state, hover_input
 #and we need to know how many times the GNN model will be called within one MPC timestep
 MPC_dt_multiple = 1
 MPC_dt = GNN_trained_dt*MPC_dt_multiple
+
+#The simulation steps once per MPC step. The sim records the pose for its finite-difference velocities once per
+#model step (model.dt), so a sim step shorter than the MPC step would hand the MPC a state up to one sim step old.
+simulation_dt = MPC_dt
 
 #Sets the MPC horizon length
 Horizon_length = 50
