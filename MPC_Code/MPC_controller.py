@@ -7,6 +7,7 @@ from gurobipy import GRB
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import solve_discrete_are
+from scipy.special import expit
 
 from utilities import quat_error_map, to_np, calculate_contact_gate, timer, quat_to_rot_matrix_np
 
@@ -829,7 +830,7 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     #Contact gate at every step, from the nominal pad distance (output 12), times the contact flag
     pad_distance = y_nominal[output_rows([12], range(N + 1))]
-    contact_gate = snap_gate(1.0 / (1.0 + np.exp(-(d0 - pad_distance) / tau)))
+    contact_gate = snap_gate(expit((d0 - pad_distance) / tau))    #expit = 1/(1+exp(-x)) without overflow
     contact_sigma = reference_trajectory["contact_flag"][:N + 1] * contact_gate
 
     #Steps 1..N carry the state and output costs (dx_0 = 0, so step 0 is a constant)
