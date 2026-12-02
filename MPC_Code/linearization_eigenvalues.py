@@ -3,7 +3,7 @@ How unstable is the GNN's linearization, in free flight vs in contact?
 
 Takes a saved run, linearizes the model at every recorded MuJoCo state (with the rotor speeds the model actually saw,
 i.e. after the motor lag), and reports for each step:
-    - max |eigenvalue| of A_k        (above 1: a mode that grows every 10 ms step on its own)
+    - max |eigenvalue| of A_k        (above 1: a mode that grows every step on its own)
     - horizon gain                   (largest singular value of A_{k+N-1} ... A_k: how much the next N steps can
                                       amplify a deviation, the number that made the QP ill-conditioned)
 both for the raw model (open loop, A_k) and for the pre-stabilized prediction the MPC actually works with
@@ -28,7 +28,7 @@ SCRIPT_FOLDER = Path(__file__).resolve().parent
 Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "Trained_Model.pt"
 
 CONTACT_CUTOFF_GAP = 0.001      #same as the MPC run file
-HORIZON_LENGTH = 50             #same as the MPC
+HORIZON_LENGTH = 25             #same as the MPC
 CHUNK = 25                      #states linearized per batch (keeps memory small)
 CONTACT_FORCE = 0.05            #N, MuJoCo normal force above this counts as contact
 
@@ -71,7 +71,7 @@ eig_max, horizon_gain = np.full(len(A), np.nan), np.full(len(A), np.nan)
 eig_max_closed, horizon_gain_closed = np.full(len(A), np.nan), np.full(len(A), np.nan)
 for k in range(len(A) - HORIZON_LENGTH + 1):
     window_A, window_B = A[k:k + HORIZON_LENGTH], B[k:k + HORIZON_LENGTH]
-    gains = prestabilizing_gains(window_A, window_B)
+    gains = prestabilizing_gains(window_A, window_B, dt)
     eig_max[k], horizon_gain[k] = growth(window_A)
     eig_max_closed[k], horizon_gain_closed[k] = growth([a + b @ K for a, b, K in zip(window_A, window_B, gains)])
 
@@ -86,18 +86,22 @@ for label, eigs, gains in [("open loop  A", eig_max, horizon_gain), ("closed loo
                   f"95th pct {np.percentile(eigs[mask], 95):.3f}, max {eigs[mask].max():.3f} | "
                   f"horizon gain median {np.median(gains[mask]):.1e}, max {gains[mask].max():.1e}")
 
-#Plot: max |eigenvalue| and horizon gain over the run, contact shaded
+#Plot. Top: the model's own linearization (open loop A_k only) - a check on the learned model, ~1 in free flight
+#(a free rigid body is marginally stable) and above 1 in contact. Bottom: how much the QP's prediction can amplify a
+#deviation over the horizon, as written (A) and as the MPC actually writes it (A + BK) - a numerical conditioning
+#measure for the QP, not a closed-loop stability result. Contact shaded.
 set_plot_style()
 fig, axes = plt.subplots(2, 1, figsize=(REPORT_WIDTH, 3.0), sharex=True)
 step_times = times[:len(A)]
-axes[0].plot(step_times, eig_max, color="#2a78d6", label="open loop $A_k$")
-axes[0].plot(step_times, eig_max_closed, color="#2ca02c", label="pre-stabilized $A_k + B_k K_k$")
+axes[0].plot(step_times, eig_max, color="#2a78d6")
 axes[0].axhline(1.0, color="black", linewidth=0.6, linestyle="--")
-axes[0].set_ylabel(r"max $|\lambda|$")
-axes[0].legend(loc="upper left", frameon=False)
-axes[1].semilogy(step_times, horizon_gain, color="#2a78d6")
-axes[1].semilogy(step_times, horizon_gain_closed, color="#2ca02c")
-axes[1].set_ylabel(f"{HORIZON_LENGTH}-step gain")
+axes[0].set_ylabel(r"max $|\lambda(A_k)|$")
+axes[0].set_title("Learned model, open loop", fontsize="medium")
+axes[1].semilogy(step_times, horizon_gain, color="#2a78d6", label="as written: $A_k$")
+axes[1].semilogy(step_times, horizon_gain_closed, color="#2ca02c", label="pre-stabilized: $A_k + B_k K_k$")
+axes[1].set_ylabel(r"$\| \Phi_{k+N,k} \|_2$")
+axes[1].set_title(f"QP prediction growth over the {HORIZON_LENGTH}-step horizon", fontsize="medium")
+axes[1].legend(loc="upper left", frameon=False)
 for ax in axes:
     ax.fill_between(step_times, 0, 1, where=in_contact, transform=ax.get_xaxis_transform(),
                     color="gray", alpha=0.15, linewidth=0)
