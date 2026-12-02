@@ -25,7 +25,7 @@ from pathlib import Path
 SCRIPT_FOLDER = Path(__file__).resolve().parent
 
 
-Run_Name = "testing_freeflight"
+Run_Name = "baseline"
 
 #Seeds the random scenario so this exact run can be regenerated later
 seed =  int(np.random.SeedSequence().entropy % 2**32)
@@ -163,7 +163,7 @@ hover_input = model.calculate_hover_inputs().cpu().numpy()
 
 #Generates the reference trajectory based on the wall and wind conditions set above, this needed to
 #happen after model because we needed the pad offset from the model
-scenario = "line_horizontal"  # Example scenario, can be changed to "push", "line_horizontal", "line_vertical", or "circle"
+scenario = "line_vertical"  # Example scenario, can be changed to "push", "line_horizontal", "line_vertical", or "circle"
 trajectory_time_length, reference_trajectory = trajectory_generator.generate_trajectory(scenario,force_range=(1, 1))
 # trajectory_time_length, reference_trajectory = trajectory_generator.generate_free_flight_trajectory(time_range = [0.5,0.5])
 
