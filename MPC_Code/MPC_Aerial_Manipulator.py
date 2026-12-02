@@ -51,9 +51,12 @@ CONTACT_CUTOFF_GAP = 0.001
 #call, about a minute each, so the first MPC step is slow; after that both run as fused graphs. The first compiled
 #call is checked against the uncompiled version and switched off if they differ.
 COMPILE_ROLLOUT = True
-COMPILE_JACOBIANS = False
-#"default" = compiled kernels only; "reduce-overhead" = also CUDA graphs (gave wrong A and C on the GPU)
+COMPILE_JACOBIANS = False   #the compiled Jacobians come out wrong (A and C) on the GPU in both modes, so keep this off
+#"default" = compiled kernels only; "reduce-overhead" = also CUDA graphs
 JACOBIAN_COMPILE_MODE = "default"
+
+#QP solver: "hpipm" (the QP solver inside acados; a Riccati-based solver made for MPC) or "gurobi"
+QP_SOLVER = "hpipm"
 
 #Number of CPU cores to use: what Slurm gave this job on Roar, or every core on a normal PC
 NUM_CORES = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count()))
@@ -202,6 +205,7 @@ settings = dict(
                  input_rate_tolerance=INPUT_RATE_TOLERANCE, push_margin=MPC_controller.PUSH_MARGIN,
                  motor_tau=MPC_controller.MOTOR_TAU, terminal_weight=MPC_controller.TERMINAL_WEIGHT),
     slack_weights=dict(contact_distance=SLACK_WEIGHT_CONTACT_DISTANCE, approach=SLACK_WEIGHT_APPROACH),
+    qp_solver=QP_SOLVER,
     compile_rollout=COMPILE_ROLLOUT,
     compile_jacobians=COMPILE_JACOBIANS,
     jacobian_compile_mode=JACOBIAN_COMPILE_MODE,
@@ -370,7 +374,7 @@ for time_step in t:
         #Outputs the computed input sequence for the current MPC step
         print("Computing MPC control input sequence...")
         #mpc_control builds the same QP one step at a time (easier to read); the batched version is much faster
-        input_sequence, planned_outputs = mpc_control_batched(A_list,B_list,C_list,D_list,nom_states,rollout_input_sequence,nom_outputs,input_vector_current, reference_window,hover_input,Horizon_length,MPC_GATE_D0,MPC_GATE_TAU, wall_normal_vector, model_params, motor_speed_squared, return_plan=True)
+        input_sequence, planned_outputs = mpc_control_batched(A_list,B_list,C_list,D_list,nom_states,rollout_input_sequence,nom_outputs,input_vector_current, reference_window,hover_input,Horizon_length,MPC_GATE_D0,MPC_GATE_TAU, wall_normal_vector, model_params, motor_speed_squared, return_plan=True, qp_solver=QP_SOLVER)
         planned_output_history[time_step_index + 1] = planned_outputs
 
         #Sets the current input to the first element of the computed input sequence
