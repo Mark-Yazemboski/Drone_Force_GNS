@@ -72,7 +72,7 @@ settings = DroneTrainSettings(
     k_pad_init=0.05,                # pad drag    k_pad * |u| u
 
     # ---- windows / batches ----
-    multistep=8, batch_size=1024,
+    multistep=4, batch_size=1024,
     eval_batch_size=2048,           # no-grad passes only (stats, refit, validation): speed, not results
     pred_loss="mse",                # prediction loss, both stages: "mse" or "huber" (linear beyond huber_delta)
     huber_delta=1.0,                # normalized units: 1 = RMS of the signal the stage learns
