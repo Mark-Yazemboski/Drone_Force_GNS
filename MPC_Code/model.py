@@ -86,8 +86,19 @@ class Drone_Dynamics:
         if jacobians:
             self._compiled_jacobians = torch.compile(self.horizon_jacobians, dynamic=False, mode=jacobian_mode)
 
-    def check_compiled(self, name, compiled_result, reference_result):
-        #Once per compiled function: the largest difference from the uncompiled result, relative to each tensor's size.
+    def check_compiled(self, name, compiled_function, args, reference_result):
+        #Once per compiled function: runs it (this is where it actually compiles) and compares it to the uncompiled
+        #result. If compiling fails (e.g. no working C++ compiler on the node), it's turned off and the run goes on
+        #uncompiled.
+        self._compile_checked[name] = True
+        try:
+            compiled_result = compiled_function(*args)
+        except Exception as error:
+            print(f"compiling {name} failed ({type(error).__name__}: {str(error).splitlines()[0]}) - running it uncompiled")
+            self.disable_compiled(name)
+            return False
+
+        #The largest difference from the uncompiled result, relative to each tensor's size.
         #Each tensor's size is floored at 1e-3 of the largest one, so a tensor that is all zeros (D in free flight,
         #where nothing depends on the inputs through the contact force) is judged against the others, not against
         #its own round-off. Float reordering gives ~1e-5; anything over 1e-3 means the compiled version is wrong,
@@ -97,17 +108,19 @@ class Drone_Dynamics:
         errors = [(a - b).abs().max().item() / max(size, floor)
                   for a, b, size in zip(compiled_result, reference_result, sizes)]
         error = max(errors)
-        self._compile_checked[name] = True
         if error > 1e-3:
             print(f"compiled {name} differs from the uncompiled version ({error:.1e}; per output: "
                   + ", ".join(f"{e:.1e}" for e in errors) + ") - turning it off")
-            if name == "step":
-                self._compiled_step = None
-            else:
-                self._compiled_jacobians = None
+            self.disable_compiled(name)
             return False
         print(f"compiled {name} matches the uncompiled version (max relative difference {error:.1e})")
         return True
+
+    def disable_compiled(self, name):
+        if name == "step":
+            self._compiled_step = None
+        else:
+            self._compiled_jacobians = None
 
     def thrust_mixer(self):
         #Rotor thrusts (4,) -> [total thrust, roll moment, pitch moment, yaw moment] about the COM, body frame
@@ -440,7 +453,7 @@ class Drone_Dynamics:
                     #The uncompiled call goes first: it fills the model's edge cache, so the compiled version is
                     #traced with the cache already full (otherwise it compiles twice)
                     next_state, output = self.rollout_step(state, rotor_speeds, MPC_dt_multiple)
-                    self.check_compiled("step", self._compiled_step(state, rotor_speeds, MPC_dt_multiple),
+                    self.check_compiled("step", self._compiled_step, (state, rotor_speeds, MPC_dt_multiple),
                                         (next_state, output))
                 else:
                     next_state, output = self._compiled_step(state, rotor_speeds, MPC_dt_multiple)
@@ -451,24 +464,29 @@ class Drone_Dynamics:
         return torch.stack(nominal_states)
 
 
-    def linearize_horizon(self, nominal_states, input_sequence, MPC_dt_multiple):
+    def linearize_horizon(self, nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs=False):
         #Linearizes the dynamics about every step of the horizon at once (compiled if enable_compile was called).
         #The compiled results are copied out, since CUDA graphs reuse their output memory on the next call.
+        arguments = (nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs)
         if self._compiled_jacobians is None:
-            return self.horizon_jacobians(nominal_states, input_sequence, MPC_dt_multiple)
+            return self.horizon_jacobians(*arguments)
         if not self._compile_checked["jacobians"]:
             #The uncompiled call goes first, for the same reason as in rollout
-            reference = self.horizon_jacobians(nominal_states, input_sequence, MPC_dt_multiple)
-            self.check_compiled("jacobians", self._compiled_jacobians(nominal_states, input_sequence, MPC_dt_multiple),
-                                reference)
+            reference = self.horizon_jacobians(*arguments)
+            self.check_compiled("jacobians", self._compiled_jacobians, arguments, reference)
             return reference
-        return tuple(t.clone() for t in self._compiled_jacobians(nominal_states, input_sequence, MPC_dt_multiple))
+        return tuple(t.clone() for t in self._compiled_jacobians(*arguments))
 
-    def horizon_jacobians(self, nominal_states, input_sequence, MPC_dt_multiple):
+    def horizon_jacobians(self, nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs=False):
         #Linearizes the dynamics about EVERY step of the horizon at once.
         #nominal_states (N, 19), input_sequence (N, 4): the nominal state and input at each step
         #Returns A (N, 18, 18), B (N, 18, 4), C (N, 17, 18), D (N, 17, 4),
         #the nominal next states (N, 19), and the nominal outputs (N, 17).
+        #with_final_outputs=True: nominal_states also has the horizon's final state (N+1, 19). Its output rows come
+        #back as one more entry of C and of the nominal outputs (N+1), with no normal force (there's no input there),
+        #the same as linearize_outputs gives, but in the same batch instead of a separate call.
+        if with_final_outputs:
+            input_sequence = torch.cat([input_sequence, input_sequence[-1:]])
         N = nominal_states.shape[0]
 
         #Calculates the nominal next states and nominal outputs without any perturbations.
@@ -506,6 +524,14 @@ class Drone_Dynamics:
 
         #Convert the Jacobians into the standard state space form.
         A, B, C, D = Jx[:, :18], Ju[:, :18], Jx[:, 18:], Ju[:, 18:]
+
+        #The final state only keeps its output rows, without the normal force (output 0)
+        if with_final_outputs:
+            A, B, D, x_next_nom = A[:-1], B[:-1], D[:-1], x_next_nom[:-1]
+            C = C.clone()
+            C[-1, 0] = 0.0
+            nominal_output = nominal_output.clone()
+            nominal_output[-1, 0] = 0.0
 
         #Return state space matrices, nominal next states, and nominal outputs.
         return A, B, C, D, x_next_nom, nominal_output

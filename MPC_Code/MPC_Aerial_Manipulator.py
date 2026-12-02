@@ -264,7 +264,7 @@ planned_output_history = np.full((len(t) + 1, Horizon_length + 1, 17), np.nan, d
 #   reference:    reference window, shifted plan, motor lag on it
 #   rollout:      nominal rollout through the GNN (CPU)
 #   linearize:    Jacobians over the horizon (GPU)
-#   outputs_copy: last step's outputs, and copying everything to numpy
+#   outputs_copy: copying everything to numpy
 #   checks:       the non-finite checks before the QP
 #   qp_rows, qp_setup, qp_solve, qp_iterations, qp_total: inside mpc_control_batched (see MPC_controller.last_timing)
 #   mpc_total:    the whole MPC update, from the reference window to the selected input
@@ -355,28 +355,26 @@ for time_step in t:
                                                             with_outputs=True)    # (N+1, 19), (N, 17)
         rollout_time = timer(device) - section_start
 
-        #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian)
+        #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian), plus the output rows of the
+        #horizon's final state in the same batch (C has N+1 entries, final_outputs[-1] is the final state's outputs)
         section_start = timer(device)
-        A_all, B_all, C_all, D_all, _, _ = model.linearize_horizon(
-            nominal_states[:-1].to(device), torch_inputs.to(device), MPC_dt_multiple)
+        A_all, B_all, C_all, D_all, _, final_outputs = model.linearize_horizon(
+            nominal_states.to(device), torch_inputs.to(device), MPC_dt_multiple, with_final_outputs=True)
         linearize_time = timer(device) - section_start
 
-        #Output rows for the final state of the horizon (on the CPU, no GNN involved)
-        section_start = timer(device)
-        C_last, output_last = model_cpu.linearize_outputs(nominal_states[-1])
-
         #Lists of numpy arrays, one entry per horizon step, the way mpc_control expects them
+        section_start = timer(device)
         A_list = list(to_np(A_all))
         B_list = list(to_np(B_all))
-        C_list = list(to_np(C_all)) + [to_np(C_last)]
+        C_list = list(to_np(C_all))
         D_list = list(to_np(D_all))
         nom_states = list(to_np(nominal_states))
-        nom_outputs = list(to_np(nominal_outputs)) + [to_np(output_last)]
+        nom_outputs = list(to_np(nominal_outputs)) + [to_np(final_outputs[-1])]
         timing_history["rollout"][time_step_index] = rollout_time
         timing_history["linearize"][time_step_index] = linearize_time
         timing_history["outputs_copy"][time_step_index] = timer(device) - section_start
         print(f"  rollout: {rollout_time:.3f} s | linearize: {linearize_time:.3f} s | "
-              f"last-step outputs + copy to numpy: {timing_history['outputs_copy'][time_step_index]:.3f} s")
+              f"copy to numpy: {timing_history['outputs_copy'][time_step_index]:.3f} s")
         section_start = timer(device)
 
         #Find where the nominal rollout first goes non-finite (if it does)
