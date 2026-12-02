@@ -25,7 +25,7 @@ from pathlib import Path
 SCRIPT_FOLDER = Path(__file__).resolve().parent
 
 
-Run_Name = "testing_freeflight"
+Run_Name = "Baseline"
 
 #Seeds the random scenario so this exact run can be regenerated later
 seed =  int(np.random.SeedSequence().entropy % 2**32)
@@ -41,7 +41,7 @@ print("Saving results to:", RUN_FOLDER)
 open_event_log(RUN_FOLDER / "events.csv")
 
 #path of the trained contact and fluid model GNN
-Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "Trained_Model.pt"
+Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "diff_rate_20ms_final_multi_4.pt"
 
 #Contact force cutoff (m): the model's contact force is cut off for pad nodes farther than this from the wall,
 #which removes the small phantom force the model predicts while hovering just off the wall. None = the model as trained.
@@ -164,7 +164,7 @@ hover_input = model.calculate_hover_inputs().cpu().numpy()
 
 #Generates the reference trajectory based on the wall and wind conditions set above, this needed to
 #happen after model because we needed the pad offset from the model
-scenario = "line_horizontal"  # Example scenario, can be changed to "push", "line_horizontal", "line_vertical", or "circle"
+scenario = "line_vertical"  # Example scenario, can be changed to "push", "line_horizontal", "line_vertical", or "circle"
 trajectory_time_length, reference_trajectory = trajectory_generator.generate_trajectory(scenario,force_range=(1, 1))
 # trajectory_time_length, reference_trajectory = trajectory_generator.generate_free_flight_trajectory(time_range = [0.5,0.5])
 
@@ -192,7 +192,7 @@ MPC_dt = GNN_trained_dt*MPC_dt_multiple
 simulation_dt = MPC_dt
 
 #Sets the MPC horizon length
-Horizon_length = 50
+Horizon_length = 25
 
 #Saves the settings this run used, so the results can be matched to them later
 settings = dict(
