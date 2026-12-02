@@ -2,8 +2,6 @@
 #mpc_control builds the QP one horizon step at a time (easier to read);
 #mpc_control_batched builds the exact same QP from stacked matrices (much faster), and solves it with Gurobi or HPIPM.
 
-import gurobipy as gp
-from gurobipy import GRB
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import solve_discrete_are
@@ -121,11 +119,28 @@ STATE_SIZE = 19 #State: [position(3), velocity(3), quaternion(4), angular_veloci
 INPUT_SIZE = 4 #Input: [Rotor1rpm, Rotor2rpm, Rotor3rpm, Rotor4rpm]
 
 
-#The QP is small, so extra Gurobi threads don't help it
-gurobi_env = gp.Env(empty=True)
-gurobi_env.setParam("OutputFlag", 0)
-gurobi_env.setParam("Threads", 2)
-gurobi_env.start()
+#Gurobi is only loaded when it's used (QP_SOLVER = "gurobi", or mpc_control), so HPIPM-only runs don't need
+#gurobipy or a license
+gp = GRB = gurobi_env = None
+
+def load_gurobi():
+    global gp, GRB, gurobi_env
+    if gurobi_env is None:
+        import gurobipy
+        gp, GRB = gurobipy, gurobipy.GRB
+        #The QP is small, so extra Gurobi threads don't help it
+        gurobi_env = gp.Env(empty=True)
+        gurobi_env.setParam("OutputFlag", 0)
+        gurobi_env.setParam("Threads", 2)
+        gurobi_env.start()
+
+
+#Timing of the last mpc_control_batched call (s), for the run file to record:
+#   qp_rows:  writing the costs and constraints (everything before the solver)
+#   qp_setup: handing them to the solver (HPIPM: passing the numbers in; Gurobi: building its model)
+#   qp_solve: the solver itself (qp_iterations: its iterations; HPIPM only)
+#   qp_total: the whole call, including the checks before and the outputs after
+last_timing = {}
 
 
 #---------------------------------- Event log ----------------------------------------
@@ -517,6 +532,8 @@ def linearize_state(x_nom, dx_k):
 #Performs MPC control using the Sequential Quadratic Programming (SQP) approach
 def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_current,reference_trajectory,hover_thrust_values,horizon_length,d0,tau, wall_normal_vector, model_params, motor_speed_squared):
 
+    load_gurobi()
+
     #Converts any torch tensors to numpy, since Gurobi only works with numpy
     nominal_state = [to_np(x) for x in nominal_state]
     nominal_output = [to_np(y) for y in nominal_output]
@@ -810,6 +827,8 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #return_plan=True also returns the planned outputs (N+1, 17): what the QP predicts the outputs
     #will be with its chosen inputs, y_nom + C dx + D du (the nominal outputs if the solve fails)
     #qp_solver: "hpipm" or "gurobi" (see above)
+    call_start = timer()
+    last_timing.clear()
 
     #Converts any torch tensors to numpy
     nominal_state = [to_np(x) for x in nominal_state]
@@ -827,6 +846,7 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         for k, matrix in enumerate(matrices):
             if not np.all(np.isfinite(matrix)):
                 log_event("nan_linearization", f"{name}[{k}] - using the shifted previous plan")
+                last_timing["qp_total"] = timer() - call_start
                 return fallback()
 
     A, B, C, D = clean_jacobians(A), clean_jacobians(B), clean_jacobians(C), clean_jacobians(D)
@@ -986,11 +1006,17 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     # ---------------- Solve ----------------
 
     dynamics = (A[:N], B[:N], omega_from_u, omega_from_z, z_from_u, lag_end)
+    last_timing["qp_rows"] = timer() - build_start
     if qp_solver == "hpipm":
-        xi = solve_hpipm(qp, N, dynamics, du_lower, du_upper, build_start)
+        xi = solve_hpipm(qp, N, dynamics, du_lower, du_upper)
     else:
-        xi = solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt, build_start)
+        xi = solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt)
+    if "qp_solve" in last_timing:
+        print(f"  QP rows: {last_timing['qp_rows']:.3f} s | setup: {last_timing['qp_setup']:.3f} s | "
+              f"solve: {last_timing['qp_solve']:.3f} s"
+              + (f" ({last_timing['qp_iterations']} iterations)" if "qp_iterations" in last_timing else ""))
     if xi is None:
+        last_timing["qp_total"] = timer() - call_start
         return fallback()
 
     slack_maxes = [qp.violation("contact_distance", xi), qp.violation("approach", xi)]
@@ -1000,11 +1026,10 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     du = xi[:N, DU]
     input_sequence = du + nominal_input[:N]
     log_solution(slack_maxes, input_sequence[0], du[0])
-    if not return_plan:
-        return input_sequence
-
     #The outputs the QP planned on with those inputs
-    return input_sequence, y_nominal + np.einsum("kyc,kc->ky", outputs, xi)
+    planned_outputs = y_nominal + np.einsum("kyc,kc->ky", outputs, xi)
+    last_timing["qp_total"] = timer() - call_start
+    return (input_sequence, planned_outputs) if return_plan else input_sequence
 
 
 #Each step's xi_k from the solution's dx (N+1, 18), du (N, 4) and z (N, 4)
@@ -1053,7 +1078,9 @@ def stacked_squared_error(mpc, weights, Mx, dx, Mu, du, c, Mz=None, z=None):
 
 
 #Gurobi: the rows stacked over the horizon as one sparse problem. Returns each step's xi_k, or None if the solve failed.
-def solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt, build_start):
+def solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt):
+    load_gurobi()
+    setup_start = timer()
     nx, nu = STATE_SIZE - 1, INPUT_SIZE
     A, B, omega_from_u, omega_from_z, z_from_u, lag_end = dynamics
     du_lower, du_upper = du_lower.ravel(), du_upper.ravel()
@@ -1143,14 +1170,16 @@ def solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt, build_start):
 
     mpc.setObjective(cost, GRB.MINIMIZE)
 
-    solve_start = timer()
     growth = [A[k] + B[k] @ gains[k] for k in range(N)] if PRESTABILIZE else A
+    solve_start = timer()
+    last_timing["qp_setup"] = solve_start - setup_start
     try:
         solve_qp(mpc, growth, "closed-loop A+BK" if PRESTABILIZE else "A")
     except gp.GurobiError as error:
         log_event("solver_error", f"{error} - using the shifted previous plan")
         return None
-    print(f"  QP build: {solve_start - build_start:.3f} s | QP solve: {timer() - solve_start:.3f} s")
+    finally:
+        last_timing["qp_solve"] = timer() - solve_start
 
     if mpc.Status == GRB.SUBOPTIMAL:
         log_event("solve_suboptimal", "using it anyway")
@@ -1228,7 +1257,8 @@ def by_step(steps, N):
 
 
 #Returns each step's xi_k, or None if the solve failed
-def solve_hpipm(qp, N, dynamics, du_lower, du_upper, build_start):
+def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
+    setup_start = timer()
     A, B, omega_from_u, omega_from_z, z_from_u, lag_end = dynamics
     nu, ns = INPUT_SIZE, HPIPM_STATE_SIZE
     state_scale = HPIPM_COLUMN_SCALE[:ns]
@@ -1304,10 +1334,11 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper, build_start):
             problem.set("zu", slack_weight[rows][soft_rows[k]], k)
 
     solve_start = timer()
+    last_timing["qp_setup"] = solve_start - setup_start
     solver.solve(problem, solution)
+    last_timing["qp_solve"] = timer() - solve_start
+    last_timing["qp_iterations"] = solver.get("iter")
     status = solver.get("status")
-    print(f"  QP build: {solve_start - build_start:.3f} s | QP solve: {timer() - solve_start:.3f} s"
-          f" ({solver.get('iter')} iterations)")
 
     #0: solved, 1: hit the iteration limit, 2: step too small, 3: NaN
     if status == 1:

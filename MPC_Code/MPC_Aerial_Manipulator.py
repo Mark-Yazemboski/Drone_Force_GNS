@@ -25,7 +25,7 @@ from pathlib import Path
 SCRIPT_FOLDER = Path(__file__).resolve().parent
 
 
-Run_Name = "baseline"
+Run_Name = "testing_freeflight"
 
 #Seeds the random scenario so this exact run can be regenerated later
 seed =  int(np.random.SeedSequence().entropy % 2**32)
@@ -90,7 +90,8 @@ def save_run_data(steps_done):
              mpc_dt=MPC_dt,
              mpc_gate_d0=MPC_GATE_D0,
              seed=seed,
-             **{"reference_" + key: value for key, value in reference_trajectory.items()})
+             **{"reference_" + key: value for key, value in reference_trajectory.items()},
+             **{"timing_" + name: values[:steps_done] for name, values in timing_history.items()})
     print(f"Saved run data ({steps_done} steps) to {RUN_FOLDER / 'run_data.npz'}")
 
 
@@ -163,7 +164,7 @@ hover_input = model.calculate_hover_inputs().cpu().numpy()
 
 #Generates the reference trajectory based on the wall and wind conditions set above, this needed to
 #happen after model because we needed the pad offset from the model
-scenario = "line_vertical"  # Example scenario, can be changed to "push", "line_horizontal", "line_vertical", or "circle"
+scenario = "line_horizontal"  # Example scenario, can be changed to "push", "line_horizontal", "line_vertical", or "circle"
 trajectory_time_length, reference_trajectory = trajectory_generator.generate_trajectory(scenario,force_range=(1, 1))
 # trajectory_time_length, reference_trajectory = trajectory_generator.generate_free_flight_trajectory(time_range = [0.5,0.5])
 
@@ -257,6 +258,21 @@ predicted_friction_history = np.full((len(t) + 1, 3), np.nan)
 #What the QP planned at each MPC step: the predicted outputs over the whole horizon (for the plan plots)
 planned_output_history = np.full((len(t) + 1, Horizon_length + 1, 17), np.nan, dtype=np.float32)
 
+#Time spent in each part of each simulation step (s), saved as timing_<name> (NaN where a part didn't run that step).
+#The controller's own time (what has to fit in one MPC step for real time) is mpc_total; force_prediction and
+#mujoco_step are the simulation and plots. The first MPC step includes torch.compile.
+#   reference:    reference window, shifted plan, motor lag on it
+#   rollout:      nominal rollout through the GNN (CPU)
+#   linearize:    Jacobians over the horizon (GPU)
+#   outputs_copy: last step's outputs, and copying everything to numpy
+#   checks:       the non-finite checks before the QP
+#   qp_rows, qp_setup, qp_solve, qp_iterations, qp_total: inside mpc_control_batched (see MPC_controller.last_timing)
+#   mpc_total:    the whole MPC update, from the reference window to the selected input
+#   step_total:   the whole simulation step
+TIMING_NAMES = ["force_prediction", "mujoco_step", "reference", "rollout", "linearize", "outputs_copy", "checks",
+                "qp_rows", "qp_setup", "qp_solve", "qp_iterations", "qp_total", "mpc_total", "step_total"]
+timing_history = {name: np.full(len(t) + 1, np.nan) for name in TIMING_NAMES}
+
 
 #Model values for the push that breaks a stuck pad loose
 model_params = dict(k_f=model.motor_kf, mass=model.mass, gravity=float(model.cfg.gravity),
@@ -290,6 +306,7 @@ for time_step in t:
     predicted_force_history[time_step_index + 1] = predicted_normal
     predicted_friction_history[time_step_index + 1] = predicted_friction
     predict_time = timer(device) - step_start
+    timing_history["force_prediction"][time_step_index] = predict_time
 
     #Stores the current input in the input vector for the current time step
     input_vector[time_step_index] = input_vector_current
@@ -301,7 +318,8 @@ for time_step in t:
     state_vector_current = state_vector[time_step_index+1]
     motor_speed_squared = next_motor_speed_squared
     mujoco_friction_history[time_step_index + 1] = sim.get_friction_force()
-    print(f"  force prediction: {predict_time:.3f} s | MuJoCo step: {timer(device) - section_start:.3f} s")
+    timing_history["mujoco_step"][time_step_index] = timer(device) - section_start
+    print(f"  force prediction: {predict_time:.3f} s | MuJoCo step: {timing_history['mujoco_step'][time_step_index]:.3f} s")
 
     set_log_step(time_step_index, time_step)
 
@@ -317,6 +335,7 @@ for time_step in t:
     if time_since_last_MPC_update >= MPC_dt:
         print("Running MPC update at time step:", time_step_index)
         time_since_last_MPC_update = 0.0
+        mpc_start = timer(device)
         
         #Obtains the reference trajectory window for the current MPC update
         reference_window = trajectory_generator.get_reference_window(time_step, MPC_dt, Horizon_length)
@@ -329,6 +348,7 @@ for time_step in t:
 
         #Nominal trajectory and outputs over the horizon from the shifted plan (on the CPU: sequential, batch of 1, no gradients)
         section_start = timer(device)
+        timing_history["reference"][time_step_index] = section_start - mpc_start
         torch_state = torch.as_tensor(state_vector_current, dtype=torch.float32)
         torch_inputs = torch.as_tensor(effective_input_sequence, dtype=torch.float32)
         nominal_states, nominal_outputs = model_cpu.rollout(torch_state, torch_inputs, MPC_dt_multiple,
@@ -352,8 +372,12 @@ for time_step in t:
         D_list = list(to_np(D_all))
         nom_states = list(to_np(nominal_states))
         nom_outputs = list(to_np(nominal_outputs)) + [to_np(output_last)]
+        timing_history["rollout"][time_step_index] = rollout_time
+        timing_history["linearize"][time_step_index] = linearize_time
+        timing_history["outputs_copy"][time_step_index] = timer(device) - section_start
         print(f"  rollout: {rollout_time:.3f} s | linearize: {linearize_time:.3f} s | "
-              f"last-step outputs + copy to numpy: {timer(device) - section_start:.3f} s")
+              f"last-step outputs + copy to numpy: {timing_history['outputs_copy'][time_step_index]:.3f} s")
+        section_start = timer(device)
 
         #Find where the nominal rollout first goes non-finite (if it does)
         if not np.all(np.isfinite(state_vector_current)):
@@ -369,6 +393,7 @@ for time_step in t:
         
         
         model_pad_distance_history[time_step_index + 1] = nom_outputs[0][12]
+        timing_history["checks"][time_step_index] = timer(device) - section_start
 
         #Computes the MPC control input sequence based on the linearized system and nominal trajectory (SQP method)
         #Outputs the computed input sequence for the current MPC step
@@ -376,15 +401,20 @@ for time_step in t:
         #mpc_control builds the same QP one step at a time (easier to read); the batched version is much faster
         input_sequence, planned_outputs = mpc_control_batched(A_list,B_list,C_list,D_list,nom_states,rollout_input_sequence,nom_outputs,input_vector_current, reference_window,hover_input,Horizon_length,MPC_GATE_D0,MPC_GATE_TAU, wall_normal_vector, model_params, motor_speed_squared, return_plan=True, qp_solver=QP_SOLVER)
         planned_output_history[time_step_index + 1] = planned_outputs
+        for name, value in MPC_controller.last_timing.items():
+            timing_history[name][time_step_index] = value
 
         #Sets the current input to the first element of the computed input sequence
         input_vector_current = input_sequence[0]
+        timing_history["mpc_total"][time_step_index] = timer(device) - mpc_start
         print("Selected input for current time step:", input_vector_current)
+        print(f"  MPC update: {timing_history['mpc_total'][time_step_index]:.3f} s")
 
 
     
 
-    print(f"  TOTAL step: {timer(device) - step_start:.3f} s")
+    timing_history["step_total"][time_step_index] = timer(device) - step_start
+    print(f"  TOTAL step: {timing_history['step_total'][time_step_index]:.3f} s")
 
     #Increments the time since the last MPC update and the time step index for the next iteration
     time_since_last_MPC_update += simulation_dt

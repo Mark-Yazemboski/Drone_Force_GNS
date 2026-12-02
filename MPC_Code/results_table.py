@@ -8,6 +8,9 @@ Per run (all over the phase where the reference wants contact, unless noted):
     touch delay     first touch minus the start of the reference force ramp (s)
     release delay   time after the contact phase ends until the pad leaves the wall for good (s)
     solver          failed solves / numeric retries / suboptimal solves, from events.csv
+    MPC time        median / max time of one MPC update (ms), and the share of updates that fit in one MPC step
+                    (real time); runs saved before the timing was recorded show "-". The first MPC update
+                    (torch.compile) is left out. A breakdown by part is printed after the tables.
 
 The trajectory type (push, vertical, horizontal, circle) is read from the reference itself,
 so the folder names don't matter.
@@ -24,6 +27,18 @@ import numpy as np
 
 CONTACT_FORCE = 0.05        #N, MuJoCo normal force above this counts as touching
 TYPE_ORDER = ["push", "vertical", "horizontal", "circle"]
+#Parts of an MPC update, in order (timing_<name> in run_data.npz), for the breakdown
+TIMING_PARTS = ["reference", "rollout", "linearize", "outputs_copy", "checks", "qp_rows", "qp_setup", "qp_solve",
+                "qp_total", "mpc_total"]
+
+
+def update_timing(data):
+    #Each part's times over the MPC updates (s), without the first update (it includes torch.compile);
+    #None for runs saved before the timing was recorded
+    if "timing_mpc_total" not in data:
+        return None
+    updates = np.flatnonzero(np.isfinite(data["timing_mpc_total"]))[1:]
+    return {name: data["timing_" + name][updates] for name in TIMING_PARTS + ["qp_iterations"]}
 
 
 def quat_to_rotation(q):
@@ -114,6 +129,8 @@ def run_metrics(run_folder):
         failed=sum(e in ("solve_failed", "solver_error") for e in events),
         retries=sum(e == "numeric_retry" for e in events),
         suboptimal=sum(e == "solve_suboptimal" for e in events),
+        timing=update_timing(data),
+        mpc_dt=float(data["mpc_dt"]),
     )
 
 
@@ -131,13 +148,21 @@ rows.sort(key=lambda r: (TYPE_ORDER.index(r["type"]), r["seed"]))
 
 #Every run
 print(f"{'run':>24s} {'type':>10s} {'seed':>5s} | {'pad RMS':>8s} {'pad max':>8s} {'F RMS':>6s} "
-      f"{'contact':>8s} {'touch':>6s} {'release':>8s} | {'fail':>4s} {'retry':>5s} {'subopt':>6s}")
-print(f"{'':>24s} {'':>10s} {'':>5s} | {'mm':>8s} {'mm':>8s} {'N':>6s} {'%':>8s} {'s':>6s} {'s':>8s} |")
+      f"{'contact':>8s} {'touch':>6s} {'release':>8s} | {'fail':>4s} {'retry':>5s} {'subopt':>6s} | "
+      f"{'MPC med':>8s} {'MPC max':>8s} {'real time':>9s}")
+print(f"{'':>24s} {'':>10s} {'':>5s} | {'mm':>8s} {'mm':>8s} {'N':>6s} {'%':>8s} {'s':>6s} {'s':>8s} |"
+      f"{'':>18s} | {'ms':>8s} {'ms':>8s} {'%':>9s}")
 for r in rows:
     release = "stuck" if np.isnan(r["release_delay"]) else f"{r['release_delay']:.2f}"
+    if r["timing"] is None:
+        timing = f"{'-':>8s} {'-':>8s} {'-':>9s}"
+    else:
+        total = r["timing"]["mpc_total"]
+        timing = (f"{1000 * np.median(total):8.0f} {1000 * total.max():8.0f} "
+                  f"{100 * np.mean(total <= r['mpc_dt']):9.0f}")
     print(f"{r['name']:>24s} {r['type']:>10s} {r['seed']:5d} | {r['pad_rms']:8.1f} {r['pad_max']:8.1f} "
           f"{r['force_rms']:6.2f} {r['contact']:8.0f} {r['touch_delay']:6.2f} {release:>8s} | "
-          f"{r['failed']:4d} {r['retries']:5d} {r['suboptimal']:6d}")
+          f"{r['failed']:4d} {r['retries']:5d} {r['suboptimal']:6d} | {timing}")
 
 #Per trajectory type, as ranges over the seeds
 print("\nSummary (range over seeds):")
@@ -173,3 +198,15 @@ print(f"""    table.hline(),
   ),
   caption: [Closed-loop results over randomized seeds {seeds} for each trajectory, given as the range over seeds. Errors are over the phase where the reference wants contact; pad error is in the wall plane, force error is MuJoCo vs. reference.],
 ) <results_table>""")
+
+#Where the time goes: each part's median / max per MPC update (ms)
+timed = [r for r in rows if r["timing"] is not None]
+if timed:
+    print("\nMPC update timing, median / max (ms), first update (torch.compile) left out:")
+    print(f"{'run':>24s} " + " ".join(f"{name:>13s}" for name in TIMING_PARTS) + f" {'QP iter':>9s}")
+    for r in timed:
+        cells = [f"{1000 * np.nanmedian(r['timing'][name]):.1f}/{1000 * np.nanmax(r['timing'][name]):.1f}"
+                 for name in TIMING_PARTS]
+        iterations = r["timing"]["qp_iterations"]
+        iteration_cell = "-" if np.all(np.isnan(iterations)) else f"{np.nanmedian(iterations):.0f}/{np.nanmax(iterations):.0f}"
+        print(f"{r['name']:>24s} " + " ".join(f"{cell:>13s}" for cell in cells) + f" {iteration_cell:>9s}")
