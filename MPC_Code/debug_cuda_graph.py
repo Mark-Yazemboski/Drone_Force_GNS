@@ -1,0 +1,99 @@
+"""
+Finds which part of the Jacobians can't be recorded as a CUDA graph. Each test records one piece, in its own
+Python process (a failed recording leaves CUDA in a broken state for the rest of that process), and prints OK or the
+error. The pieces go from small to the whole thing, so the first one that fails points at the culprit.
+
+Run (from the MPC_Code folder, on a GPU node):
+    python debug_cuda_graph.py MPC_Model/diff_rate_20ms_final_multi_4.pt
+"""
+
+import subprocess
+import sys
+
+import numpy as np
+import torch
+
+TESTS = ["rollout_step", "perturb", "propagate", "outputs", "state_error", "backward", "vjp", "jacrev_small",
+         "jacobians", "jacobians_thread_local"]
+
+
+def setup(model_path, N=25):
+    from model import Drone_Dynamics
+    device = torch.device("cuda")
+    wall_normal, wall_center = np.array([-1.0, 0.0, 0.0]), np.array([1.0, 0.0, 1.0])
+    model = Drone_Dynamics(device, model_path, wall_normal_vector=wall_normal, wall_center_point=wall_center,
+                           wind_vector=np.zeros(3), contact_cutoff_gap=0.001)
+    pad = wall_center + wall_normal * (model.cfg.pad_contact_radius + 0.0005)
+    state = np.zeros(19)
+    state[0:3] = pad - model.pad_offset.cpu().numpy()
+    state[6] = 1.0
+    state = torch.as_tensor(state, dtype=torch.float32, device=device)
+    inputs = model.calculate_hover_inputs().to(device).expand(N, 4).contiguous() * 1.01
+    states, _ = model.rollout_plain(state, inputs, 1)
+    return model, states[:-1].contiguous(), inputs
+
+
+def piece(name, model, states, inputs):
+    #The function to record for each test (no arguments: everything it needs is captured from here)
+    N = states.shape[0]
+    dx = torch.zeros(N, 18, device=states.device)
+    du = torch.zeros(N, 4, device=states.device)
+
+    def forward_with_grad(dx, du):
+        perturbed = model.perturb(states, dx)
+        x_next, R_next, info = model.propagate_multi(perturbed, inputs + du, 1)
+        state_diff = model.state_error(x_next, x_next.detach(), R_next, R_next.detach())
+        return torch.cat([state_diff, model.outputs(perturbed, info["F_n"])], dim=-1).sum(0)
+
+    def backward():
+        dx_grad = dx.clone().requires_grad_(True)
+        return torch.autograd.grad(forward_with_grad(dx_grad, du).sum(), dx_grad)
+
+    pieces = dict(
+        rollout_step=lambda: model.rollout_step(states[:1], inputs[:1], 1),
+        perturb=lambda: model.perturb(states, dx),
+        propagate=lambda: model.propagate_multi(states, inputs, 1)[0],
+        outputs=lambda: model.outputs(states, torch.zeros(N, device=states.device)),
+        state_error=lambda: model.state_error(states[:, :], states[:, :], *[model.propagate_multi(states, inputs, 1)[1]] * 2),
+        backward=backward,
+        vjp=lambda: torch.func.vjp(forward_with_grad, dx, du)[1](torch.ones(35, device=states.device)),
+        jacrev_small=lambda: torch.func.jacrev(lambda x: model.perturb(states, x).sum(0))(dx),
+        jacobians=lambda: model.horizon_jacobians(states, inputs, 1),
+        jacobians_thread_local=lambda: model.horizon_jacobians(states, inputs, 1),
+    )
+    return pieces[name]
+
+
+def run_test(name, model_path):
+    model, states, inputs = setup(model_path)
+    function = piece(name, model, states, inputs)
+    mode = "thread_local" if name.endswith("thread_local") else "global"
+    with torch.no_grad() if name in ("rollout_step", "perturb", "propagate", "outputs", "state_error") else torch.enable_grad():
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                function()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode=mode):
+            function()
+        graph.replay()
+        torch.cuda.synchronize()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[2] == "--test":
+        run_test(sys.argv[3], sys.argv[1])
+        print("OK")
+        sys.exit(0)
+
+    model_path = sys.argv[1]
+    print(f"{'piece':>24s}  result")
+    for name in TESTS:
+        result = subprocess.run([sys.executable, __file__, model_path, "--test", name], capture_output=True, text=True)
+        if result.returncode == 0 and "OK" in result.stdout:
+            print(f"{name:>24s}  OK")
+        else:
+            lines = [line for line in result.stderr.strip().splitlines() if "Error" in line or "error" in line]
+            print(f"{name:>24s}  FAILED: {(lines[-1] if lines else result.stderr.strip()[-300:])[:200]}")
