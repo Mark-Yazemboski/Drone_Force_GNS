@@ -603,13 +603,14 @@ class Drone_Dynamics:
         #Convert the Jacobians into the standard state space form.
         A, B, C, D = Jx[:, :18], Ju[:, :18], Jx[:, 18:], Ju[:, 18:]
 
-        #The final state only keeps its output rows, without the normal force (output 0)
+        #The final state only keeps its output rows, without the normal force (output 0). zero_() rather than
+        #"= 0.0": assigning a Python number copies it over from the CPU, which a CUDA graph can't record.
         if with_final_outputs:
             A, B, D, x_next_nom = A[:-1], B[:-1], D[:-1], x_next_nom[:-1]
             C = C.clone()
-            C[-1, 0] = 0.0
+            C[-1, 0].zero_()
             nominal_output = nominal_output.clone()
-            nominal_output[-1, 0] = 0.0
+            nominal_output[-1, 0].zero_()
 
         #Return state space matrices, nominal next states, and nominal outputs.
         return A, B, C, D, x_next_nom, nominal_output
