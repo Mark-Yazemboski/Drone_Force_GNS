@@ -41,7 +41,7 @@ print("Saving results to:", RUN_FOLDER)
 open_event_log(RUN_FOLDER / "events.csv")
 
 #path of the trained contact and fluid model GNN
-Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "diff_rate_20ms_final_multi_4.pt"
+Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "20ms_L64_mp32_final.pt"
 
 #Contact force cutoff (m): the model's contact force is cut off for pad nodes farther than this from the wall,
 #which removes the small phantom force the model predicts while hovering just off the wall. None = the model as trained.
