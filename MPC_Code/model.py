@@ -22,6 +22,23 @@ def matvec(M, v):
 #Drone dynamics wrapper class for MPC controller.
 #This will take in a trained drone dynamics model and provide an
 #interface for the MPC controller to interact with it.
+def matches_reference(label, result, reference):
+    #Checks a faster version (compiled, CUDA graph) against the normal one: the largest difference, relative to each
+    #tensor's size. Each tensor's size is floored at 1e-3 of the largest one, so a tensor that is all zeros (D in free
+    #flight, where nothing depends on the inputs through the contact force) is judged against the others, not against
+    #its own round-off. Float reordering gives ~1e-5; anything over 1e-3 means the faster version is wrong.
+    sizes = [b.abs().max().item() for b in reference]
+    floor = 1e-3 * max(sizes)
+    errors = [(a - b).abs().max().item() / max(size, floor) for a, b, size in zip(result, reference, sizes)]
+    error = max(errors)
+    if error > 1e-3:
+        print(f"{label} differs from the normal version ({error:.1e}; per output: "
+              + ", ".join(f"{e:.1e}" for e in errors) + ") - turning it off")
+        return False
+    print(f"{label} matches the normal version (max relative difference {error:.1e})")
+    return True
+
+
 class Drone_Dynamics:
 
     # Initialize the drone dynamics model with the given model path.
@@ -70,6 +87,11 @@ class Drone_Dynamics:
         self._compiled_jacobians = None
         self._compile_checked = dict(step=False, jacobians=False)
 
+        #CUDA graphs of the horizon Jacobians and the whole nominal rollout (enable_cuda_graphs): which are on, and the
+        #recorded graphs (one per horizon length)
+        self._graph_names = set()
+        self._graphs = {}
+
         #Body-frame inertia and its inverse (the world-frame inverse is R I^-1 R^T, so no solve is needed)
         self.I_body = self.model.J_body * self.mass
         self.I_body_inv = torch.linalg.inv(self.I_body)
@@ -97,23 +119,9 @@ class Drone_Dynamics:
             print(f"compiling {name} failed ({type(error).__name__}: {str(error).splitlines()[0]}) - running it uncompiled")
             self.disable_compiled(name)
             return False
-
-        #The largest difference from the uncompiled result, relative to each tensor's size.
-        #Each tensor's size is floored at 1e-3 of the largest one, so a tensor that is all zeros (D in free flight,
-        #where nothing depends on the inputs through the contact force) is judged against the others, not against
-        #its own round-off. Float reordering gives ~1e-5; anything over 1e-3 means the compiled version is wrong,
-        #so it's turned off.
-        sizes = [b.abs().max().item() for b in reference_result]
-        floor = 1e-3 * max(sizes)
-        errors = [(a - b).abs().max().item() / max(size, floor)
-                  for a, b, size in zip(compiled_result, reference_result, sizes)]
-        error = max(errors)
-        if error > 1e-3:
-            print(f"compiled {name} differs from the uncompiled version ({error:.1e}; per output: "
-                  + ", ".join(f"{e:.1e}" for e in errors) + ") - turning it off")
+        if not matches_reference(f"compiled {name}", compiled_result, reference_result):
             self.disable_compiled(name)
             return False
-        print(f"compiled {name} matches the uncompiled version (max relative difference {error:.1e})")
         return True
 
     def disable_compiled(self, name):
@@ -121,6 +129,59 @@ class Drone_Dynamics:
             self._compiled_step = None
         else:
             self._compiled_jacobians = None
+
+    def enable_cuda_graphs(self, jacobians=True, rollout=False):
+        #Runs the horizon Jacobians and/or the whole nominal rollout as CUDA graphs (GPU only). On the GPU each of the
+        #thousands of small operations costs ~20 us to launch from Python, far more than its GPU work. A CUDA graph
+        #records every kernel once (on the first call for a horizon length) and then replays them all as a single
+        #launch, with the new inputs copied into the recorded ones. The first call is checked against the normal
+        #version, and the graph is turned off if recording fails or the results differ.
+        if self.device.type != "cuda":
+            print("CUDA graphs need the GPU - running normally")
+            return
+        self._graph_names = {name for name, on in [("jacobians", jacobians), ("rollout", rollout)] if on}
+
+    def run_graphed(self, name, function, tensors, constants):
+        #function(*tensors, *constants) through its CUDA graph; None if that graph is off (the caller runs it normally)
+        if name not in self._graph_names:
+            return None
+        key = (name, constants) + tuple(tuple(t.shape) for t in tensors)
+        if key in self._graphs:
+            return self.replay_graph(key, tensors)
+
+        #First call for this shape: run it normally, record it, and check the replay against the normal result.
+        #Recording needs a few warm-up runs on a side stream first (they also fill the model's edge cache).
+        reference = function(*tensors, *constants)
+        try:
+            static_inputs = [t.clone() for t in tensors]
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    function(*static_inputs, *constants)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_outputs = function(*static_inputs, *constants)
+            self._graphs[key] = (graph, static_inputs, static_outputs)
+            replayed = self.replay_graph(key, tensors)
+        except Exception as error:
+            print(f"recording the {name} CUDA graph failed ({type(error).__name__}: {str(error).splitlines()[0]}) "
+                  "- running it normally")
+            self._graph_names.discard(name)
+            return reference
+        if not matches_reference(f"{name} CUDA graph", replayed, reference):
+            self._graph_names.discard(name)
+        return reference
+
+    def replay_graph(self, key, tensors):
+        #Copies the new inputs into the recorded ones, replays, and copies the outputs out (the next replay
+        #overwrites them)
+        graph, static_inputs, static_outputs = self._graphs[key]
+        for static, new in zip(static_inputs, tensors):
+            static.copy_(new)
+        graph.replay()
+        return tuple(t.clone() for t in static_outputs)
 
     def thrust_mixer(self):
         #Rotor thrusts (4,) -> [total thrust, roll moment, pitch moment, yaw moment] about the COM, body frame
@@ -442,6 +503,10 @@ class Drone_Dynamics:
         #state_vector (19,), input_sequence (N, 4) -> nominal states (N + 1, 19), starting with state_vector
         #with_outputs=True also returns the nominal outputs (N, 17) at the first N states, using each step's
         #normal force, so every horizon step has fresh outputs even when its Jacobians are reused.
+        graphed = self.run_graphed("rollout", self.rollout_plain, (state_vector, input_sequence), (MPC_dt_multiple,))
+        if graphed is not None:
+            return graphed if with_outputs else graphed[0]
+
         nominal_outputs = []
         with torch.no_grad():
             nominal_states = [state_vector]
@@ -463,11 +528,26 @@ class Drone_Dynamics:
             return torch.stack(nominal_states), torch.stack(nominal_outputs)
         return torch.stack(nominal_states)
 
+    def rollout_plain(self, state_vector, input_sequence, MPC_dt_multiple):
+        #The rollout as written (never compiled): nominal states (N + 1, 19) and outputs (N, 17). What the rollout's
+        #CUDA graph records.
+        with torch.no_grad():
+            states, outputs = [state_vector], []
+            for rotor_speeds in input_sequence:
+                next_state, output = self.rollout_step(states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0), MPC_dt_multiple)
+                states.append(next_state[0])
+                outputs.append(output[0])
+        return torch.stack(states), torch.stack(outputs)
+
 
     def linearize_horizon(self, nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs=False):
         #Linearizes the dynamics about every step of the horizon at once (compiled if enable_compile was called).
         #The compiled results are copied out, since CUDA graphs reuse their output memory on the next call.
         arguments = (nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs)
+        graphed = self.run_graphed("jacobians", self.horizon_jacobians, (nominal_states, input_sequence),
+                                   (MPC_dt_multiple, with_final_outputs))
+        if graphed is not None:
+            return graphed
         if self._compiled_jacobians is None:
             return self.horizon_jacobians(*arguments)
         if not self._compile_checked["jacobians"]:
@@ -489,14 +569,9 @@ class Drone_Dynamics:
             input_sequence = torch.cat([input_sequence, input_sequence[-1:]])
         N = nominal_states.shape[0]
 
-        #Calculates the nominal next states and nominal outputs without any perturbations.
-        with torch.no_grad():
-            x_next_nom, R_next_nom, info_nom = self.propagate_multi(nominal_states, input_sequence, MPC_dt_multiple)
-            nominal_output = self.outputs(nominal_states, info_nom["F_n"])
-
         def g(dx, du):
-            #Deviation of the next state and the outputs from their nominal values,
-            #given small perturbations in the current state and input, for every horizon step.
+            #Deviation of the next state and the outputs, given small perturbations in the current state and input,
+            #for every horizon step.
 
             #Perturb the state and input based on the provided deviations.
             perturbed_state = self.perturb(nominal_states, dx)
@@ -504,21 +579,24 @@ class Drone_Dynamics:
 
             #Propagate the perturbed state and input through the system dynamics.
             x_next, R_next, info = self.propagate_multi(perturbed_state, perturbed_input, MPC_dt_multiple)
+            outputs = self.outputs(perturbed_state, info["F_n"])
 
-            state_diff = self.state_error(x_next, x_next_nom, R_next, R_next_nom)
-            output_diff = self.outputs(perturbed_state, info["F_n"]) - nominal_output
+            #The nominal next state is this one with the gradient cut: at dx = 0 it's the same value, so the
+            #derivatives are the same, without a separate nominal pass through the model (~20% of the work)
+            state_diff = self.state_error(x_next, x_next.detach(), R_next, R_next.detach())
 
             #Each horizon step only depends on its own perturbation, so summing over the steps
             #keeps every step's derivatives separate: d(sum)/d(dx_k) = d(g_k)/d(dx_k).
             #One Jacobian of the sum then gives the Jacobians of all N steps at once.
-            return torch.cat([state_diff, output_diff], dim=-1).sum(0)
+            #The nominal next states and outputs come along as extra values (no derivatives).
+            return torch.cat([state_diff, outputs], dim=-1).sum(0), (x_next.detach(), outputs.detach())
 
         #Compute the Jacobians of the function g with respect to the state and input deviations
         #(reverse mode, all 35 output rows at once; torch.func so it can be compiled as one graph).
         #Jx: (35, N, 18), Ju: (35, N, 4) -> reordered so the horizon step comes first
         zeros_dx = torch.zeros(N, 18, device=self.device)
         zeros_du = torch.zeros(N, 4, device=self.device)
-        Jx, Ju = torch.func.jacrev(g, argnums=(0, 1))(zeros_dx, zeros_du)
+        (Jx, Ju), (x_next_nom, nominal_output) = torch.func.jacrev(g, argnums=(0, 1), has_aux=True)(zeros_dx, zeros_du)
         Jx = Jx.permute(1, 0, 2)
         Ju = Ju.permute(1, 0, 2)
 

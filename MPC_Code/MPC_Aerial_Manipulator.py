@@ -55,6 +55,12 @@ COMPILE_JACOBIANS = False   #the compiled Jacobians come out wrong (A and C) on 
 #"default" = compiled kernels only; "reduce-overhead" = also CUDA graphs
 JACOBIAN_COMPILE_MODE = "default"
 
+#CUDA graphs (GPU only): the horizon Jacobians, and optionally the whole nominal rollout, are recorded once and then
+#replayed each step as one launch instead of thousands of small ones (each costs ~20 us to launch from Python).
+#The first call is checked against the normal version and the graph is turned off if they differ.
+GRAPH_JACOBIANS = True
+GRAPH_ROLLOUT = False      #True: the rollout runs on the GPU as a CUDA graph instead of the compiled CPU rollout
+
 #QP solver: "hpipm" (the QP solver inside acados; a Riccati-based solver made for MPC) or "gurobi"
 QP_SOLVER = "hpipm"
 
@@ -145,6 +151,11 @@ if COMPILE_ROLLOUT:
         torch.set_num_threads(1)    #the compiled rollout is ~3x faster on one thread than on four
 if COMPILE_JACOBIANS:
     model.enable_compile(rollout=False, jacobians=True, jacobian_mode=JACOBIAN_COMPILE_MODE)
+if GRAPH_JACOBIANS or GRAPH_ROLLOUT:
+    model.enable_cuda_graphs(jacobians=GRAPH_JACOBIANS, rollout=GRAPH_ROLLOUT)
+
+#The model the nominal rollout runs on: the GPU one when its rollout is a CUDA graph, the CPU one otherwise
+rollout_model = model if GRAPH_ROLLOUT and device.type == "cuda" else model_cpu
 
 #Pulls out the contact model parameters from the trained GNN to be used in the MPC controller for the contact determination
 d0, tau = model.model.contact_d0, model.model.contact_tau
@@ -210,6 +221,7 @@ settings = dict(
     compile_rollout=COMPILE_ROLLOUT,
     compile_jacobians=COMPILE_JACOBIANS,
     jacobian_compile_mode=JACOBIAN_COMPILE_MODE,
+    graph_jacobians=GRAPH_JACOBIANS, graph_rollout=GRAPH_ROLLOUT,
     limits=dict(motor_min=MOTOR_MIN, motor_max=MOTOR_MAX, motor_rate=MOTOR_RATE_LIM,
                 trust_region=INPUT_TRUST_REGION, contact_max_dist=CONTACT_MAX_DIST,
                 rotor_min_dist=ROTOR_MIN_DIST, roll_lim=ROLL_LIM, pitch_lim=PITCH_LIM),
@@ -346,13 +358,14 @@ for time_step in t:
         #The rotor speeds the model sees for those commands, after the motor lag
         effective_input_sequence, _ = motor_map(rollout_input_sequence, motor_speed_squared, MPC_dt)
 
-        #Nominal trajectory and outputs over the horizon from the shifted plan (on the CPU: sequential, batch of 1, no gradients)
+        #Nominal trajectory and outputs over the horizon from the shifted plan (sequential, batch of 1, no gradients;
+        #on the CPU, or on the GPU as a CUDA graph)
         section_start = timer(device)
         timing_history["reference"][time_step_index] = section_start - mpc_start
-        torch_state = torch.as_tensor(state_vector_current, dtype=torch.float32)
-        torch_inputs = torch.as_tensor(effective_input_sequence, dtype=torch.float32)
-        nominal_states, nominal_outputs = model_cpu.rollout(torch_state, torch_inputs, MPC_dt_multiple,
-                                                            with_outputs=True)    # (N+1, 19), (N, 17)
+        torch_state = torch.as_tensor(state_vector_current, dtype=torch.float32, device=rollout_model.device)
+        torch_inputs = torch.as_tensor(effective_input_sequence, dtype=torch.float32, device=rollout_model.device)
+        nominal_states, nominal_outputs = rollout_model.rollout(torch_state, torch_inputs, MPC_dt_multiple,
+                                                                with_outputs=True)    # (N+1, 19), (N, 17)
         rollout_time = timer(device) - section_start
 
         #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian), plus the output rows of the
