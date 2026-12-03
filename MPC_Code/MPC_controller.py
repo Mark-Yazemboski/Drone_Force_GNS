@@ -6,6 +6,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import solve_discrete_are
 from scipy.special import expit
+from ctypes import CDLL, c_char_p, c_int, c_void_p
 try:
     #HPIPM, the QP solver inside acados (QP_SOLVER = "hpipm"); its libraries load when it's first used
     from hpipm_python import hpipm_ocp_qp_dim, hpipm_ocp_qp, hpipm_ocp_qp_sol, hpipm_ocp_qp_solver_arg, hpipm_ocp_qp_solver
@@ -270,13 +271,12 @@ JACOBIAN_ZERO = 1e-6
 JACOBIAN_FLOOR = 1e-9
 
 def clean_jacobians(matrices):
-    cleaned = []
-    for matrix in matrices:
-        matrix = np.array(matrix, dtype=float)
-        row_max = np.abs(matrix).max(axis=-1, keepdims=True)
-        matrix[(np.abs(matrix) < JACOBIAN_ZERO * row_max) | (np.abs(matrix) < JACOBIAN_FLOOR)] = 0.0
-        cleaned.append(matrix)
-    return cleaned
+    #All the horizon's matrices at once: (N, rows, columns)
+    matrices = np.array(matrices, dtype=float)
+    magnitude = np.abs(matrices)
+    row_max = magnitude.max(axis=-1, keepdims=True)
+    matrices[(magnitude < JACOBIAN_ZERO * row_max) | (magnitude < JACOBIAN_FLOOR)] = 0.0
+    return matrices
 
 
 #Snaps gate values within GATE_SNAP of 0 or 1 to exactly 0 or 1. A sigmoid far from its center gives values like
@@ -343,13 +343,36 @@ def prestabilizing_gains(A, B, dt):
 #Q matrix the identity). P is the LQR cost-to-go for the last step's linearization. None if the Riccati equation has
 #no usable solution (an unstable mode the inputs can't reach, which can happen in contact): the step then runs
 #without a terminal cost, and the event log says so.
+def riccati_doubling(A, B, Q, R, iterations=60, tolerance=1e-10):
+    #The discrete Riccati equation's solution P by the doubling algorithm: each iteration doubles the horizon the
+    #cost-to-go covers, so it converges in ~10 iterations (several times faster than solve_discrete_are's QZ
+    #decomposition here, and as accurate). None if it doesn't converge.
+    G = B @ np.linalg.solve(R, B.T)
+    H = Q.copy()
+    identity = np.eye(len(A))
+    for _ in range(iterations):
+        W = identity + G @ H
+        A_over_W = np.linalg.solve(W, A)
+        G = G + A @ np.linalg.solve(W, G) @ A.T
+        H_next = H + A_over_W.T @ H @ A
+        A = A @ A_over_W
+        if not np.all(np.isfinite(H_next)):
+            return None
+        if np.abs(H_next - H).max() <= tolerance * max(1.0, np.abs(H_next).max()):
+            return 0.5 * (H_next + H_next.T)
+        H = H_next
+    return None
+
+
 def terminal_cost_factor(A_last, B_last, dt):
     Q, R = riccati_weights(B_last.shape[1], dt)
-    try:
-        P = solve_discrete_are(A_last, B_last, Q, R)
-    except (np.linalg.LinAlgError, ValueError) as error:
-        log_event("terminal_cost_skipped", f"no Riccati solution ({error})")
-        return None
+    P = riccati_doubling(A_last, B_last, Q, R)
+    if P is None:
+        try:
+            P = solve_discrete_are(A_last, B_last, Q, R)
+        except (np.linalg.LinAlgError, ValueError) as error:
+            log_event("terminal_cost_skipped", f"no Riccati solution ({error})")
+            return None
     if not np.all(np.isfinite(P)):
         log_event("terminal_cost_skipped", "Riccati solution is not finite")
         return None
@@ -431,7 +454,16 @@ def cross3(a, b):
     return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
 
 
+def quat_to_rot_matrix_batch(q):
+    #(m, 4) [w, x, y, z] quaternions -> (m, 3, 3) rotation matrices (the same formula as quat_to_rot_matrix_np)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    return np.stack([w * w + x * x - y * y - z * z, 2 * (x * y - w * z), 2 * (x * z + w * y),
+                     2 * (x * y + w * z), w * w - x * x + y * y - z * z, 2 * (y * z - w * x),
+                     2 * (x * z - w * y), 2 * (y * z + w * x), w * w - x * x - y * y + z * z], axis=-1).reshape(-1, 3, 3)
+
+
 def stuck_push_rows(nominal_state, nominal_input, nominal_output, reference_trajectory, contact_sigma, n, params, N):
+    #All horizon steps at once (arrays over the steps); returns one row pair per push step
     in_plane = np.eye(3) - np.outer(n, n)
     weight = np.array([0.0, 0.0, -params["mass"] * params["gravity"]])
     k_f, mixer = params["k_f"], np.asarray(params["mixer"], dtype=float)
@@ -443,43 +475,46 @@ def stuck_push_rows(nominal_state, nominal_input, nominal_output, reference_traj
     #1-3), plus the thrust (along body z at the COM) taken about the pad: (COM - pad) x e3 = -pad_offset x e3
     moment_per_thrust = mixer[1:4] - np.outer(cross3(pad_offset, e3), np.ones(4))
 
-    rows = []
-    for k in range(N):
-        position_error = reference_trajectory["pad_position"][k] - nominal_output[k][3:6]
-        wanted_velocity = in_plane @ (reference_trajectory["pad_velocity"][k] + position_error / CATCH_UP_TIME)
-        wanted_speed = np.linalg.norm(wanted_velocity)
-        if contact_sigma[k] < 0.5 or wanted_speed < SLIDE_MIN_SPEED:
-            continue
+    #The steps that push: in contact, the reference wants the pad moving, and the plan has it moving slower
+    outputs = np.asarray(nominal_output[:N], dtype=float)
+    position_error = reference_trajectory["pad_position"][:N] - outputs[:, 3:6]
+    wanted_velocity = (reference_trajectory["pad_velocity"][:N] + position_error / CATCH_UP_TIME) @ in_plane.T
+    wanted_speed = np.linalg.norm(wanted_velocity, axis=1)
+    steps = np.flatnonzero((np.asarray(contact_sigma[:N]) >= 0.5) & (wanted_speed >= SLIDE_MIN_SPEED))
+    direction = wanted_velocity[steps] / wanted_speed[steps, None]
+    scale = np.clip(1.0 - np.einsum("mi,mi->m", direction, outputs[steps, 6:9]) / wanted_speed[steps], 0.0, 1.0)
+    keep = scale > 0.0
+    steps, direction, scale = steps[keep], direction[keep], scale[keep]
+    if len(steps) == 0:
+        return []
 
-        direction = wanted_velocity / wanted_speed
-        scale = np.clip(1.0 - direction @ nominal_output[k][6:9] / wanted_speed, 0.0, 1.0)
-        if scale == 0.0:
-            continue
+    R = quat_to_rot_matrix_batch(np.asarray([nominal_state[k][6:10] for k in steps], dtype=float))
+    b3 = R[:, :, 2]
+    omega = np.asarray(nominal_input, dtype=float)[steps]
+    thrusts = k_f * omega ** 2
+    thrust_per_speed = 2 * k_f * omega
+    target = PUSH_MARGIN * params["mu"] * np.maximum(outputs[steps, 0], 0.0)
 
-        R = quat_to_rot_matrix_np(nominal_state[k][6:10])
-        b3 = R[:, 2]
-        omega = nominal_input[k]
-        thrusts = k_f * omega ** 2
-        thrust_per_speed = 2 * k_f * omega
-        target = PUSH_MARGIN * params["mu"] * max(nominal_output[k][0], 0.0)
+    #Force row: the applied force (thrust + gravity) along the slide direction, minus the target, and its gradients
+    #(see applied_force_row)
+    thrust = thrusts.sum(axis=1)
+    force_theta = thrust[:, None] * np.cross(b3, direction)
+    force_u = np.einsum("mi,mi->m", direction, b3)[:, None] * thrust_per_speed
+    force_constant = np.einsum("mi,mi->m", direction, thrust[:, None] * b3 + weight) - target
 
-        #Force row: the applied force along the slide direction
-        force_theta, force_u, force_value = applied_force_row(b3, omega, direction, params)
-        force_constant = force_value - target
+    #Swing row: moment about the pad, about the axis the push would swing the body around, as a force at the pad
+    axis = np.cross(n, direction)
+    world_moment = np.einsum("mij,mj->mi", R, thrusts @ moment_per_thrust.T)    # rotor part + thrust part
+    com_from_pad = -R @ pad_offset                                              # world frame
+    swing_constant = (np.einsum("mi,mi->m", axis, world_moment)
+                      + np.einsum("mi,mi->m", axis, np.cross(com_from_pad, weight)))
+    #attitude: the body-frame part rotates with R; gravity's part through com_from_pad = -R pad_offset
+    swing_theta = np.cross(world_moment, axis) + np.cross(com_from_pad, np.cross(weight, axis))
+    swing_u = np.einsum("mi,mij,jk->mk", axis, R, moment_per_thrust) * thrust_per_speed
 
-        #Swing row: moment about the pad, about the axis the push would swing the body around, as a force at the pad
-        axis = cross3(n, direction)
-        body_moment = moment_per_thrust @ thrusts                  # rotor part + thrust part, body frame
-        com_from_pad = -R @ pad_offset                             # world frame
-        swing_constant = axis @ (R @ body_moment) + axis @ cross3(com_from_pad, weight)
-        #attitude: the body-frame part rotates with R; gravity's part through com_from_pad = -R pad_offset
-        swing_theta = cross3(R @ body_moment, axis) + cross3(com_from_pad, cross3(weight, axis))
-        swing_u = (axis @ R @ moment_per_thrust) * thrust_per_speed
-
-        rows.append((k, np.vstack([force_theta, swing_theta / lever]),
-                     np.vstack([force_u, swing_u / lever]),
-                     np.array([force_constant, swing_constant / lever]), scale))
-    return rows
+    return [(int(k), np.vstack([force_theta[i], swing_theta[i] / lever]), np.vstack([force_u[i], swing_u[i] / lever]),
+             np.array([force_constant[i], swing_constant[i] / lever]), float(scale[i]))
+            for i, k in enumerate(steps)]
 
 #The wall's in-plane axes: horizontal along the wall, and up the wall (same as the scenario generator and plots)
 def wall_axes(wall_normal_vector):
@@ -843,11 +878,11 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     #If the linearization produced NaN/inf anywhere, don't build the QP, fall back to the shifted plan
     for name, matrices in [("A", A), ("B", B), ("C", C), ("D", D), ("output", nominal_output), ("state", nominal_state)]:
-        for k, matrix in enumerate(matrices):
-            if not np.all(np.isfinite(matrix)):
-                log_event("nan_linearization", f"{name}[{k}] - using the shifted previous plan")
-                last_timing["qp_total"] = timer() - call_start
-                return fallback()
+        finite = np.isfinite(np.asarray(matrices, dtype=float)).reshape(len(matrices), -1).all(axis=1)
+        if not finite.all():
+            log_event("nan_linearization", f"{name}[{int(np.argmin(finite))}] - using the shifted previous plan")
+            last_timing["qp_total"] = timer() - call_start
+            return fallback()
 
     A, B, C, D = clean_jacobians(A), clean_jacobians(B), clean_jacobians(C), clean_jacobians(D)
 
@@ -1207,6 +1242,32 @@ HPIPM_COLUMN_SCALE = np.concatenate([np.ones(18), np.full(12, HPIPM_INPUT_SCALE)
 hpipm_objects = {}
 
 
+class HpipmCalls:
+    #Passes numbers into an HPIPM problem, and reads its solution, through HPIPM's C functions directly. The Python
+    #wrapper's set()/get() do several conversions and checks per call, which add up over the ~400 calls per MPC step.
+    def __init__(self, problem, solution):
+        library = CDLL("libhpipm.so")
+        self.set_function = library.d_ocp_qp_set
+        self.set_function.argtypes = [c_char_p, c_int, c_void_p, c_void_p]
+        self.get_functions = dict(x=library.d_ocp_qp_sol_get_x, u=library.d_ocp_qp_sol_get_u)
+        for function in self.get_functions.values():
+            function.argtypes = [c_int, c_void_p, c_void_p]
+        self.problem, self.solution = problem.qp_struct, solution.qp_sol_struct
+        self.fields = {}
+
+    def set(self, field, value, k):
+        #value: a vector, or a matrix (HPIPM takes matrices column by column)
+        if field not in self.fields:
+            self.fields[field] = field.encode()
+        value = np.asfortranarray(value, dtype=np.float64)
+        self.set_function(self.fields[field], k, value.ctypes.data, self.problem)
+
+    def get(self, field, k, size):
+        value = np.empty(size)
+        self.get_functions[field](k, self.solution, value.ctypes.data)
+        return value
+
+
 def hpipm_setup(N, constraint_counts, soft_rows):
     key = (N, tuple(constraint_counts), tuple(tuple(rows) for rows in soft_rows))
     if key in hpipm_objects:
@@ -1245,7 +1306,8 @@ def hpipm_setup(N, constraint_counts, soft_rows):
     for tolerance in ["tol_stat", "tol_eq", "tol_ineq", "tol_comp"]:
         arg.set(tolerance, 1e-6)
     hpipm_objects.clear()
-    hpipm_objects[key] = (problem, hpipm_ocp_qp_sol(dim), hpipm_ocp_qp_solver(dim, arg))
+    solution = hpipm_ocp_qp_sol(dim)
+    hpipm_objects[key] = (HpipmCalls(problem, solution), hpipm_ocp_qp_solver(dim, arg), problem, solution)
     return hpipm_objects[key]
 
 
@@ -1280,7 +1342,7 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
     constraint_by_step = by_step(constraint_steps, N)
     soft_rows = [np.flatnonzero(slack_weight[rows] > 0) for rows in constraint_by_step]
 
-    problem, solution, solver = hpipm_setup(N, [len(rows) for rows in constraint_by_step], soft_rows)
+    calls, solver, problem, solution = hpipm_setup(N, [len(rows) for rows in constraint_by_step], soft_rows)
 
     #Dynamics: dx_{k+1} = A dx + B (omega_u du + omega_z z),  z_{k+1} = end z + z_from_u du,  previous input = du
     state_matrix = np.zeros((N, ns, ns))
@@ -1295,10 +1357,10 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
     input_matrix *= HPIPM_INPUT_SCALE / state_scale[:, None]
     for k in range(N):
         if k > 0:
-            problem.set("A", state_matrix[k], k)
-        problem.set("B", input_matrix[k], k)
-        problem.set("lbu", du_lower[k] / HPIPM_INPUT_SCALE, k)
-        problem.set("ubu", du_upper[k] / HPIPM_INPUT_SCALE, k)
+            calls.set("A", state_matrix[k], k)
+        calls.set("B", input_matrix[k], k)
+        calls.set("lbu", du_lower[k] / HPIPM_INPUT_SCALE, k)
+        calls.set("ubu", du_upper[k] / HPIPM_INPUT_SCALE, k)
 
     for k in range(N + 1):
         #Costs: sum w (row xi + c)^2 = xi^T (2 R^T W R) xi / 2 + (2 R^T W c)^T xi + const
@@ -1306,13 +1368,13 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
         hessian = 2.0 * cost_rows[rows].T @ weighted_rows[rows]
         gradient = 2.0 * weighted_rows[rows].T @ cost_constants[rows]
         if k > 0:
-            problem.set("Q", hessian[:ns, :ns], k)
-            problem.set("q", gradient[:ns], k)
+            calls.set("Q", hessian[:ns, :ns], k)
+            calls.set("q", gradient[:ns], k)
         if k < N:
-            problem.set("R", hessian[DU, DU], k)
-            problem.set("r", gradient[DU], k)
+            calls.set("R", hessian[DU, DU], k)
+            calls.set("r", gradient[DU], k)
             if k > 0:
-                problem.set("S", hessian[DU, :ns], k)
+                calls.set("S", hessian[DU, :ns], k)
 
         #Constraints: lower <= C state + D input <= upper, with a side switched off where it's +-inf or the row
         #doesn't apply at this MPC step
@@ -1320,18 +1382,18 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
         if len(rows) == 0:
             continue
         if k > 0:
-            problem.set("C", constraint_rows[rows, :ns], k)
+            calls.set("C", constraint_rows[rows, :ns], k)
         if k < N:
-            problem.set("D", constraint_rows[rows][:, DU], k)
+            calls.set("D", constraint_rows[rows][:, DU], k)
         lower_on = np.isfinite(lower[rows]) & active[rows]
         upper_on = np.isfinite(upper[rows]) & active[rows]
-        problem.set("lg", np.where(lower_on, lower[rows], 0.0), k)
-        problem.set("ug", np.where(upper_on, upper[rows], 0.0), k)
-        problem.set("lg_mask", lower_on.astype(float), k)
-        problem.set("ug_mask", upper_on.astype(float), k)
+        calls.set("lg", np.where(lower_on, lower[rows], 0.0), k)
+        calls.set("ug", np.where(upper_on, upper[rows], 0.0), k)
+        calls.set("lg_mask", lower_on.astype(float), k)
+        calls.set("ug_mask", upper_on.astype(float), k)
         if len(soft_rows[k]):
-            problem.set("zl", slack_weight[rows][soft_rows[k]], k)
-            problem.set("zu", slack_weight[rows][soft_rows[k]], k)
+            calls.set("zl", slack_weight[rows][soft_rows[k]], k)
+            calls.set("zu", slack_weight[rows][soft_rows[k]], k)
 
     solve_start = timer()
     last_timing["qp_setup"] = solve_start - setup_start
@@ -1351,7 +1413,7 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
     xi = np.zeros((N + 1, STAGE_WIDTH))
     for k in range(N + 1):
         if k > 0:
-            xi[k, :ns] = solution.get("x", k).ravel() * state_scale
+            xi[k, :ns] = calls.get("x", k, ns) * state_scale
         if k < N:
-            xi[k, DU] = solution.get("u", k).ravel() * HPIPM_INPUT_SCALE
+            xi[k, DU] = calls.get("u", k, nu) * HPIPM_INPUT_SCALE
     return xi

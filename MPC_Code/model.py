@@ -91,6 +91,7 @@ class Drone_Dynamics:
         #recorded graphs (one per horizon length)
         self._graph_names = set()
         self._graphs = {}
+        self._gpu_step = None
 
         #Body-frame inertia and its inverse (the world-frame inverse is R I^-1 R^T, so no solve is needed)
         self.I_body = self.model.J_body * self.mass
@@ -130,19 +131,29 @@ class Drone_Dynamics:
         else:
             self._compiled_jacobians = None
 
-    def enable_cuda_graphs(self, jacobians=True, rollout=False):
+    def enable_cuda_graphs(self, jacobians=True, rollout=False, compile_rollout=False):
         #Runs the horizon Jacobians and/or the whole nominal rollout as CUDA graphs (GPU only). On the GPU each of the
         #thousands of small operations costs ~20 us to launch from Python, far more than its GPU work. A CUDA graph
         #records every kernel once (on the first call for a horizon length) and then replays them all as a single
         #launch, with the new inputs copied into the recorded ones. The first call is checked against the normal
         #version, and the graph is turned off if recording fails or the results differ.
+        #compile_rollout=True: the rollout step is compiled for the GPU first (forward only: fewer, fused kernels per
+        #step), and the compiled steps are what gets recorded. If that fails, the plain rollout is recorded instead.
         if self.device.type != "cuda":
             print("CUDA graphs need the GPU - running normally")
             return
         self._graph_names = {name for name, on in [("jacobians", jacobians), ("rollout", rollout)] if on}
+        if rollout and compile_rollout:
+            self._gpu_step = torch.compile(self.rollout_step, dynamic=False)
+            self._graph_names.add("rollout_compiled")
 
-    def run_graphed(self, name, function, tensors, constants):
-        #function(*tensors, *constants) through its CUDA graph; None if that graph is off (the caller runs it normally)
+    def rollout_graph_on(self):
+        #Whether the rollout is running as a CUDA graph (compiled or not)
+        return bool({"rollout", "rollout_compiled"} & self._graph_names)
+
+    def run_graphed(self, name, function, tensors, constants, reference_function=None):
+        #function(*tensors, *constants) through its CUDA graph; None if that graph is off (the caller runs it normally).
+        #The first call checks it against reference_function (default: function itself, run normally).
         if name not in self._graph_names:
             return None
         key = (name, constants) + tuple(tuple(t.shape) for t in tensors)
@@ -150,8 +161,9 @@ class Drone_Dynamics:
             return self.replay_graph(key, tensors)
 
         #First call for this shape: run it normally, record it, and check the replay against the normal result.
-        #Recording needs a few warm-up runs on a side stream first (they also fill the model's edge cache).
-        reference = function(*tensors, *constants)
+        #Recording needs a few warm-up runs on a side stream first (they also fill the model's edge cache, and
+        #compile a compiled function).
+        reference = (reference_function or function)(*tensors, *constants)
         try:
             static_inputs = [t.clone() for t in tensors]
             stream = torch.cuda.Stream()
@@ -503,9 +515,12 @@ class Drone_Dynamics:
         #state_vector (19,), input_sequence (N, 4) -> nominal states (N + 1, 19), starting with state_vector
         #with_outputs=True also returns the nominal outputs (N, 17) at the first N states, using each step's
         #normal force, so every horizon step has fresh outputs even when its Jacobians are reused.
-        graphed = self.run_graphed("rollout", self.rollout_plain, (state_vector, input_sequence), (MPC_dt_multiple,))
-        if graphed is not None:
-            return graphed if with_outputs else graphed[0]
+        compiled_rollout = lambda state, inputs, M: self.rollout_plain(state, inputs, M, step=self._gpu_step)
+        for name, function in [("rollout_compiled", compiled_rollout), ("rollout", self.rollout_plain)]:
+            graphed = self.run_graphed(name, function, (state_vector, input_sequence), (MPC_dt_multiple,),
+                                       reference_function=self.rollout_plain)
+            if graphed is not None:
+                return graphed if with_outputs else graphed[0]
 
         nominal_outputs = []
         with torch.no_grad():
@@ -528,13 +543,14 @@ class Drone_Dynamics:
             return torch.stack(nominal_states), torch.stack(nominal_outputs)
         return torch.stack(nominal_states)
 
-    def rollout_plain(self, state_vector, input_sequence, MPC_dt_multiple):
-        #The rollout as written (never compiled): nominal states (N + 1, 19) and outputs (N, 17). What the rollout's
-        #CUDA graph records.
+    def rollout_plain(self, state_vector, input_sequence, MPC_dt_multiple, step=None):
+        #The rollout as written: nominal states (N + 1, 19) and outputs (N, 17). What the rollout's CUDA graph records,
+        #with step = the compiled GPU step when compile_rollout is on.
+        step = step or self.rollout_step
         with torch.no_grad():
             states, outputs = [state_vector], []
             for rotor_speeds in input_sequence:
-                next_state, output = self.rollout_step(states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0), MPC_dt_multiple)
+                next_state, output = step(states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0), MPC_dt_multiple)
                 states.append(next_state[0])
                 outputs.append(output[0])
         return torch.stack(states), torch.stack(outputs)
