@@ -14,7 +14,8 @@ import numpy as np
 import torch
 
 TESTS = ["rollout_step", "perturb", "propagate", "outputs", "state_error", "backward", "vjp", "jacrev_small",
-         "jacobians", "jacobians_thread_local", "jacobians_final", "model_graph_jacobians", "model_graph_rollout"]
+         "jacobians", "jacobians_thread_local", "jacobians_final", "jacobians_analytic", "model_graph_jacobians",
+         "model_graph_rollout", "model_graph_rollout_compiled"]
 
 
 def setup(model_path, N=25):
@@ -62,6 +63,7 @@ def piece(name, model, all_states, inputs):
         jacobians=lambda: model.horizon_jacobians(states, inputs, 1),
         jacobians_thread_local=lambda: model.horizon_jacobians(states, inputs, 1),
         jacobians_final=lambda: model.horizon_jacobians(all_states, inputs, 1, True),
+        jacobians_analytic=lambda: model.horizon_jacobians_analytic(all_states, inputs, 1, True),
     )
     return pieces[name]
 
@@ -71,10 +73,12 @@ def run_test(name, model_path):
     if name.startswith("model_graph"):
         #Exactly what the MPC does: the model's own graph recording, checked against the normal version
         if name.endswith("jacobians"):
+            #With the analytic derivatives, as the MPC runs it (checked against autograd, then recorded)
+            model.analytic_jacobians = True
             model.enable_cuda_graphs(jacobians=True, rollout=False)
             call = lambda: model.linearize_horizon(states, inputs, 1, with_final_outputs=True)
         else:
-            model.enable_cuda_graphs(jacobians=False, rollout=True)
+            model.enable_cuda_graphs(jacobians=False, rollout=True, compile_rollout=name.endswith("compiled"))
             call = lambda: model.rollout(states[0], inputs, 1, with_outputs=True)
         for _ in range(3):
             call()
@@ -103,12 +107,12 @@ if __name__ == "__main__":
         sys.exit(0)
 
     model_path = sys.argv[1]
-    print(f"{'piece':>24s}  result")
+    print(f"{'piece':>28s}  result")
     for name in TESTS:
         result = subprocess.run([sys.executable, __file__, model_path, "--test", name], capture_output=True, text=True)
         if result.returncode == 0 and "OK" in result.stdout:
-            message = [line for line in result.stdout.splitlines() if "CUDA graph" in line]
-            print(f"{name:>24s}  OK" + (f"  ({message[0].strip()})" if message else ""))
+            messages = [line.strip() for line in result.stdout.splitlines() if "CUDA graph" in line or "analytic" in line]
+            print(f"{name:>28s}  OK" + "".join(f"\n{'':>30s}{message}" for message in messages))
         else:
             lines = [line for line in result.stderr.strip().splitlines() if "Error" in line or "error" in line]
-            print(f"{name:>24s}  FAILED: {(lines[-1] if lines else result.stderr.strip()[-300:])[:200]}")
+            print(f"{name:>28s}  FAILED: {(lines[-1] if lines else result.stderr.strip()[-300:])[:200]}")

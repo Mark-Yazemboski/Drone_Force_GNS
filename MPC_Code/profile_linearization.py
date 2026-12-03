@@ -1,7 +1,7 @@
 """
 Speed of the MPC's GNN work (the nominal rollout and the horizon Jacobians), each way it can run:
-    Jacobians:  normal (GPU)  |  CUDA graph (GPU)
-    Rollout:    normal (GPU)  |  CUDA graph (GPU)  |  compiled (CPU, 1 thread, what the MPC uses now)
+    Jacobians:  normal (GPU)  |  CUDA graph (GPU)  |  analytic, normal and CUDA graph (GPU)
+    Rollout:    normal (GPU)  |  compiled CUDA graph (GPU)  |  compiled (CPU, 1 thread)
 Each faster version is checked against the normal one first. For each, prints the median time and the number of
 GPU kernel launches (on the GPU, time is ~20 us per launch from Python; a CUDA graph is one launch).
 
@@ -74,11 +74,20 @@ print(f"\nhorizon N = {N} | parameters: {sum(p.numel() for p in model.model.para
 jacobians_normal = lambda: model.horizon_jacobians(nominal_states, inputs, 1, True)
 rollout_normal = lambda: model.rollout_plain(state, inputs, 1)
 rows = [("Jacobians, normal", jacobians_normal), ("Rollout, normal (GPU)", rollout_normal)]
-model.enable_cuda_graphs(jacobians=True, rollout=True)
-model.linearize_horizon(nominal_states, inputs, 1, with_final_outputs=True)
+model.enable_cuda_graphs(jacobians=True, rollout=True, compile_rollout=True)
+graphed = lambda function: model.run_graphed("jacobians", function, (nominal_states, inputs), (1, True))
+graphed(model.horizon_jacobians)
 model.rollout(state, inputs, 1, with_outputs=True)
-rows += [("Jacobians, CUDA graph", lambda: model.linearize_horizon(nominal_states, inputs, 1, with_final_outputs=True)),
-         ("Rollout, CUDA graph", lambda: model.rollout(state, inputs, 1, with_outputs=True))]
+rows += [("Jacobians, CUDA graph", lambda: graphed(model.horizon_jacobians)),
+         ("Rollout, compiled graph", lambda: model.rollout(state, inputs, 1, with_outputs=True))]
+
+#Analytic derivatives: checked against autograd once, then normal and as a CUDA graph
+from model import matches_reference
+matches_reference("analytic Jacobians", model.horizon_jacobians_analytic(nominal_states, inputs, 1, True),
+                  model.horizon_jacobians(nominal_states, inputs, 1, True))
+graphed(model.horizon_jacobians_analytic)
+rows += [("Jacobians, analytic", lambda: model.horizon_jacobians_analytic(nominal_states, inputs, 1, True)),
+         ("Jacobians, analytic graph", lambda: graphed(model.horizon_jacobians_analytic))]
 
 if not args.no_cpu_rollout:
     #The MPC's current rollout: compiled, on the CPU, one thread

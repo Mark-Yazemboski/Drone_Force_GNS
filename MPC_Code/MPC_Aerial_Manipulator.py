@@ -41,7 +41,7 @@ print("Saving results to:", RUN_FOLDER)
 open_event_log(RUN_FOLDER / "events.csv")
 
 #path of the trained contact and fluid model GNN
-Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "20ms_L64_mp32_final.pt"
+Trained_model_path = SCRIPT_FOLDER / "MPC_Model" / "diff_rate_20ms_final_multi_4.pt"
 
 #Contact force cutoff (m): the model's contact force is cut off for pad nodes farther than this from the wall,
 #which removes the small phantom force the model predicts while hovering just off the wall. None = the model as trained.
@@ -61,6 +61,10 @@ JACOBIAN_COMPILE_MODE = "default"
 GRAPH_JACOBIANS = True
 GRAPH_ROLLOUT = True       #True: the rollout runs on the GPU as a CUDA graph instead of the compiled CPU rollout
 COMPILE_GRAPH_ROLLOUT = True   #compile the GPU rollout step first (fused kernels, ~1 min at startup), then record it
+
+#Analytic derivatives for the integrator, state error and outputs: autograd only goes through the force part with
+#the networks (fewer GPU kernels). Only for MPC_dt_multiple = 1. The first call is checked against full autograd.
+ANALYTIC_JACOBIANS = True
 
 #QP solver: "hpipm" (the QP solver inside acados; a Riccati-based solver made for MPC) or "gurobi"
 QP_SOLVER = "hpipm"
@@ -152,6 +156,7 @@ if COMPILE_ROLLOUT:
         torch.set_num_threads(1)    #the compiled rollout is ~3x faster on one thread than on four
 if COMPILE_JACOBIANS:
     model.enable_compile(rollout=False, jacobians=True, jacobian_mode=JACOBIAN_COMPILE_MODE)
+model.analytic_jacobians = ANALYTIC_JACOBIANS
 if GRAPH_JACOBIANS or GRAPH_ROLLOUT:
     model.enable_cuda_graphs(jacobians=GRAPH_JACOBIANS, rollout=GRAPH_ROLLOUT, compile_rollout=COMPILE_GRAPH_ROLLOUT)
 
@@ -222,7 +227,7 @@ settings = dict(
     compile_rollout=COMPILE_ROLLOUT,
     compile_jacobians=COMPILE_JACOBIANS,
     jacobian_compile_mode=JACOBIAN_COMPILE_MODE,
-    graph_jacobians=GRAPH_JACOBIANS, graph_rollout=GRAPH_ROLLOUT, compile_graph_rollout=COMPILE_GRAPH_ROLLOUT,
+    analytic_jacobians=ANALYTIC_JACOBIANS, graph_jacobians=GRAPH_JACOBIANS, graph_rollout=GRAPH_ROLLOUT, compile_graph_rollout=COMPILE_GRAPH_ROLLOUT,
     limits=dict(motor_min=MOTOR_MIN, motor_max=MOTOR_MAX, motor_rate=MOTOR_RATE_LIM,
                 trust_region=INPUT_TRUST_REGION, contact_max_dist=CONTACT_MAX_DIST,
                 rotor_min_dist=ROTOR_MIN_DIST, roll_lim=ROLL_LIM, pitch_lim=PITCH_LIM),
