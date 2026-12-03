@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 TESTS = ["rollout_step", "perturb", "propagate", "outputs", "state_error", "backward", "vjp", "jacrev_small",
-         "jacobians", "jacobians_thread_local"]
+         "jacobians", "jacobians_thread_local", "jacobians_final", "model_graph_jacobians", "model_graph_rollout"]
 
 
 def setup(model_path, N=25):
@@ -30,11 +30,12 @@ def setup(model_path, N=25):
     state = torch.as_tensor(state, dtype=torch.float32, device=device)
     inputs = model.calculate_hover_inputs().to(device).expand(N, 4).contiguous() * 1.01
     states, _ = model.rollout_plain(state, inputs, 1)
-    return model, states[:-1].contiguous(), inputs
+    return model, states, inputs
 
 
-def piece(name, model, states, inputs):
+def piece(name, model, all_states, inputs):
     #The function to record for each test (no arguments: everything it needs is captured from here)
+    states = all_states[:-1].contiguous()
     N = states.shape[0]
     dx = torch.zeros(N, 18, device=states.device)
     du = torch.zeros(N, 4, device=states.device)
@@ -60,12 +61,25 @@ def piece(name, model, states, inputs):
         jacrev_small=lambda: torch.func.jacrev(lambda x: model.perturb(states, x).sum(0))(dx),
         jacobians=lambda: model.horizon_jacobians(states, inputs, 1),
         jacobians_thread_local=lambda: model.horizon_jacobians(states, inputs, 1),
+        jacobians_final=lambda: model.horizon_jacobians(all_states, inputs, 1, True),
     )
     return pieces[name]
 
 
 def run_test(name, model_path):
     model, states, inputs = setup(model_path)
+    if name.startswith("model_graph"):
+        #Exactly what the MPC does: the model's own graph recording, checked against the normal version
+        if name.endswith("jacobians"):
+            model.enable_cuda_graphs(jacobians=True, rollout=False)
+            call = lambda: model.linearize_horizon(states, inputs, 1, with_final_outputs=True)
+        else:
+            model.enable_cuda_graphs(jacobians=False, rollout=True)
+            call = lambda: model.rollout(states[0], inputs, 1, with_outputs=True)
+        for _ in range(3):
+            call()
+        torch.cuda.synchronize()
+        return
     function = piece(name, model, states, inputs)
     mode = "thread_local" if name.endswith("thread_local") else "global"
     with torch.no_grad() if name in ("rollout_step", "perturb", "propagate", "outputs", "state_error") else torch.enable_grad():
@@ -93,7 +107,8 @@ if __name__ == "__main__":
     for name in TESTS:
         result = subprocess.run([sys.executable, __file__, model_path, "--test", name], capture_output=True, text=True)
         if result.returncode == 0 and "OK" in result.stdout:
-            print(f"{name:>24s}  OK")
+            message = [line for line in result.stdout.splitlines() if "CUDA graph" in line]
+            print(f"{name:>24s}  OK" + (f"  ({message[0].strip()})" if message else ""))
         else:
             lines = [line for line in result.stderr.strip().splitlines() if "Error" in line or "error" in line]
             print(f"{name:>24s}  FAILED: {(lines[-1] if lines else result.stderr.strip()[-300:])[:200]}")
