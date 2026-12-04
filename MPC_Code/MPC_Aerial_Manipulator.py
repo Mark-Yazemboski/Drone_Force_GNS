@@ -69,6 +69,17 @@ ANALYTIC_JACOBIANS = True
 #QP solver: "hpipm" (the QP solver inside acados; a Riccati-based solver made for MPC) or "gurobi"
 QP_SOLVER = "hpipm"
 
+#How HPIPM solves (see MPC_controller.py; a failed solve is always retried cold in robust mode):
+#   HPIPM_MODE: "robust", "balance" or "speed" (cheaper interior point steps)
+#   HPIPM_PARTIAL_CONDENSING: 0 = off, or how many blocks to condense the horizon into (same solution, faster solve)
+#   HPIPM_WARM_START: start from the last step's solution
+HPIPM_MODE = "speed"
+HPIPM_PARTIAL_CONDENSING = 5
+HPIPM_WARM_START = True
+MPC_controller.HPIPM_MODE = HPIPM_MODE
+MPC_controller.HPIPM_PARTIAL_CONDENSING = HPIPM_PARTIAL_CONDENSING
+MPC_controller.HPIPM_WARM_START = HPIPM_WARM_START
+
 #Number of CPU cores to use: what Slurm gave this job on Roar, or every core on a normal PC
 NUM_CORES = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count()))
 
@@ -223,7 +234,8 @@ settings = dict(
                  input_rate_tolerance=INPUT_RATE_TOLERANCE, push_margin=MPC_controller.PUSH_MARGIN,
                  motor_tau=MPC_controller.MOTOR_TAU, terminal_weight=MPC_controller.TERMINAL_WEIGHT),
     slack_weights=dict(contact_distance=SLACK_WEIGHT_CONTACT_DISTANCE, approach=SLACK_WEIGHT_APPROACH),
-    qp_solver=QP_SOLVER,
+    qp_solver=QP_SOLVER, hpipm_mode=HPIPM_MODE, hpipm_partial_condensing=HPIPM_PARTIAL_CONDENSING,
+    hpipm_warm_start=HPIPM_WARM_START,
     compile_rollout=COMPILE_ROLLOUT,
     compile_jacobians=COMPILE_JACOBIANS,
     jacobian_compile_mode=JACOBIAN_COMPILE_MODE,

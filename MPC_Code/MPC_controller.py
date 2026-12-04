@@ -6,10 +6,10 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import solve_discrete_are
 from scipy.special import expit
-from ctypes import CDLL, c_char_p, c_int, c_void_p
+from ctypes import CDLL, byref, c_char_p, c_double, c_int, c_size_t, c_void_p, cast, create_string_buffer
 try:
     #HPIPM, the QP solver inside acados (QP_SOLVER = "hpipm"); its libraries load when it's first used
-    from hpipm_python import hpipm_ocp_qp_dim, hpipm_ocp_qp, hpipm_ocp_qp_sol, hpipm_ocp_qp_solver_arg, hpipm_ocp_qp_solver
+    from hpipm_python import hpipm_ocp_qp_dim, hpipm_ocp_qp, hpipm_ocp_qp_sol
 except ImportError:
     hpipm_ocp_qp_dim = None
 
@@ -1241,6 +1241,20 @@ HPIPM_COLUMN_SCALE = np.concatenate([np.ones(18), np.full(12, HPIPM_INPUT_SCALE)
 #they're made on the first step and each step after only passes in the new numbers.
 hpipm_objects = {}
 
+#How HPIPM solves (the run file sets these):
+#   HPIPM_MODE: "robust" (the default), "balance", "speed" or "speed_abs", HPIPM's presets for its interior point
+#     method (robust is the most careful about ill-conditioned steps; speed takes cheaper ones)
+#   HPIPM_PARTIAL_CONDENSING: 0 for off, or the number of blocks to condense the horizon into (e.g. 5: 25 steps become
+#     5 blocks of 5). Each block's inputs are stacked and its states eliminated, so the solver runs a shorter
+#     recursion on bigger matrices, which suits the blocked linear algebra better. Same QP, same solution
+#   HPIPM_WARM_START: start each solve from the last one's solution (inputs, states and multipliers). The QP is in
+#     deviations from the shifted previous plan, so the last solution is close; mostly the multipliers carry over
+#Whatever these are, a solve that fails is retried once from a cold start in robust mode before giving up.
+HPIPM_MODE = "robust"
+HPIPM_PARTIAL_CONDENSING = 0
+HPIPM_WARM_START = False
+HPIPM_MODES = dict(speed_abs=0, speed=1, balance=2, robust=3)
+
 
 class HpipmCalls:
     #Passes numbers into an HPIPM problem, and reads its solution, through HPIPM's C functions directly. The Python
@@ -1268,8 +1282,104 @@ class HpipmCalls:
         return value
 
 
+class HpipmSolver:
+    #HPIPM's interior point solver, called through its C functions so the mode, partial condensing and warm start
+    #can be set (the Python wrapper has no partial condensing). problem/solution: the full horizon's QP and solution
+    def __init__(self, dim, problem, solution, N):
+        self.library = library = CDLL("libhpipm.so")
+        for name in ["d_ocp_qp_dim_strsize", "d_ocp_qp_dim_memsize", "d_ocp_qp_strsize", "d_ocp_qp_memsize",
+                     "d_ocp_qp_sol_strsize", "d_ocp_qp_sol_memsize", "d_ocp_qp_ipm_arg_strsize",
+                     "d_ocp_qp_ipm_arg_memsize", "d_ocp_qp_ipm_ws_strsize", "d_ocp_qp_ipm_ws_memsize",
+                     "d_part_cond_qp_arg_memsize", "d_part_cond_qp_ws_memsize"]:
+            getattr(library, name).restype = c_size_t
+        self.buffers = []    #keeps HPIPM's memory alive
+        self.problem, self.solution = problem.qp_struct, solution.qp_sol_struct
+        self.blocks = HPIPM_PARTIAL_CONDENSING if 0 < HPIPM_PARTIAL_CONDENSING < N else 0
+
+        if self.blocks:
+            blocks = self.blocks
+            self.block_size = (c_int * (blocks + 1))()
+            library.d_part_cond_qp_compute_block_size(N, blocks, self.block_size)
+            solve_dim = self.allocate(library.d_ocp_qp_dim_strsize())
+            library.d_ocp_qp_dim_create(blocks, solve_dim, self.allocate(library.d_ocp_qp_dim_memsize(blocks)))
+            library.d_part_cond_qp_compute_dim(dim.dim_struct, self.block_size, solve_dim)
+            self.condense_arg = self.allocate(64)
+            library.d_part_cond_qp_arg_create(blocks, self.condense_arg,
+                                              self.allocate(library.d_part_cond_qp_arg_memsize(blocks)))
+            library.d_part_cond_qp_arg_set_default(self.condense_arg)
+            self.condense_ws = self.allocate(64)
+            size = library.d_part_cond_qp_ws_memsize(dim.dim_struct, self.block_size, solve_dim, self.condense_arg)
+            library.d_part_cond_qp_ws_create(dim.dim_struct, self.block_size, solve_dim, self.condense_arg,
+                                             self.condense_ws, self.allocate(size))
+            self.solve_problem = self.allocate(library.d_ocp_qp_strsize())
+            library.d_ocp_qp_create(solve_dim, self.solve_problem, self.allocate(library.d_ocp_qp_memsize(solve_dim)))
+            self.solve_solution = self.allocate(library.d_ocp_qp_sol_strsize())
+            library.d_ocp_qp_sol_create(solve_dim, self.solve_solution,
+                                        self.allocate(library.d_ocp_qp_sol_memsize(solve_dim)))
+        else:
+            solve_dim, self.solve_problem, self.solve_solution = dim.dim_struct, self.problem, self.solution
+
+        #The chosen settings, and the cold robust start the retry uses
+        self.main = self.ipm(solve_dim, HPIPM_MODE, 2 if HPIPM_WARM_START else 0)
+        self.fallback = self.ipm(solve_dim, "robust", 0)
+        self.has_solution = False
+
+    def allocate(self, size):
+        buffer = create_string_buffer(size)
+        self.buffers.append(buffer)
+        return cast(buffer, c_void_p)
+
+    def ipm(self, solve_dim, mode, warm_start):
+        library = self.library
+        arg = self.allocate(library.d_ocp_qp_ipm_arg_strsize())
+        library.d_ocp_qp_ipm_arg_create(solve_dim, arg, self.allocate(library.d_ocp_qp_ipm_arg_memsize(solve_dim)))
+        library.d_ocp_qp_ipm_arg_set_default(HPIPM_MODES[mode], arg)
+        settings = dict(iter_max=c_int(100), warm_start=c_int(warm_start))
+        settings.update({name: c_double(1e-6) for name in ["tol_stat", "tol_eq", "tol_ineq", "tol_comp"]})
+        for name, value in settings.items():
+            library.d_ocp_qp_ipm_arg_set(c_char_p(name.encode()), byref(value), arg)
+        workspace = self.allocate(library.d_ocp_qp_ipm_ws_strsize())
+        library.d_ocp_qp_ipm_ws_create(solve_dim, arg, workspace,
+                                       self.allocate(library.d_ocp_qp_ipm_ws_memsize(solve_dim, arg)))
+        return arg, workspace
+
+    def run(self, arg, workspace):
+        self.library.d_ocp_qp_ipm_solve(self.solve_problem, self.solve_solution, arg, workspace)
+        status, iterations = c_int(), c_int()
+        self.library.d_ocp_qp_ipm_get_status(workspace, byref(status))
+        self.library.d_ocp_qp_ipm_get_iter(workspace, byref(iterations))
+        return status.value, iterations.value
+
+    def solve(self):
+        #Returns HPIPM's status (0: solved, 1: hit the iteration limit, 2: step too small, 3: NaN) and its iterations
+        #(both tries' if it retried)
+        if self.blocks:
+            self.library.d_part_cond_qp_cond(self.problem, self.solve_problem, self.condense_arg, self.condense_ws)
+        #A warm start needs a previous solution: the first solve, and the one after a failure, start cold
+        first_try = self.main if self.has_solution or not HPIPM_WARM_START else self.fallback
+        status, iterations = self.run(*first_try)
+        self.workspace = first_try[1]
+        if status >= 2 and first_try is not self.fallback:
+            log_event("solve_retry", f"hpipm status {status} ({HPIPM_MODE}, warm start {HPIPM_WARM_START}) - "
+                                     f"retrying from a cold start in robust mode")
+            status, retry_iterations = self.run(*self.fallback)
+            iterations += retry_iterations
+            self.workspace = self.fallback[1]
+        self.has_solution = status < 2
+        if self.blocks and status < 2:
+            self.library.d_part_cond_qp_expand_sol(self.problem, self.solve_solution, self.solution,
+                                                   self.condense_arg, self.condense_ws)
+        return status, iterations
+
+    def residual(self, name):
+        value = c_double()
+        getattr(self.library, f"d_ocp_qp_ipm_get_max_res_{name}")(self.workspace, byref(value))
+        return value.value
+
+
 def hpipm_setup(N, constraint_counts, soft_rows):
-    key = (N, tuple(constraint_counts), tuple(tuple(rows) for rows in soft_rows))
+    key = (N, tuple(constraint_counts), tuple(tuple(rows) for rows in soft_rows), HPIPM_MODE, HPIPM_PARTIAL_CONDENSING,
+           HPIPM_WARM_START)
     if key in hpipm_objects:
         return hpipm_objects[key]
     if hpipm_ocp_qp_dim is None:
@@ -1301,13 +1411,9 @@ def hpipm_setup(N, constraint_counts, soft_rows):
             problem.set("Zl", np.zeros(len(soft_rows[k])), k)
             problem.set("Zu", np.zeros(len(soft_rows[k])), k)
 
-    arg = hpipm_ocp_qp_solver_arg(dim, "robust")
-    arg.set("iter_max", 100)
-    for tolerance in ["tol_stat", "tol_eq", "tol_ineq", "tol_comp"]:
-        arg.set(tolerance, 1e-6)
     hpipm_objects.clear()
     solution = hpipm_ocp_qp_sol(dim)
-    hpipm_objects[key] = (HpipmCalls(problem, solution), hpipm_ocp_qp_solver(dim, arg), problem, solution)
+    hpipm_objects[key] = (HpipmCalls(problem, solution), HpipmSolver(dim, problem, solution, N), problem, solution)
     return hpipm_objects[key]
 
 
@@ -1397,15 +1503,13 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
 
     solve_start = timer()
     last_timing["qp_setup"] = solve_start - setup_start
-    solver.solve(problem, solution)
+    status, last_timing["qp_iterations"] = solver.solve()
     last_timing["qp_solve"] = timer() - solve_start
-    last_timing["qp_iterations"] = solver.get("iter")
-    status = solver.get("status")
 
     #0: solved, 1: hit the iteration limit, 2: step too small, 3: NaN
     if status == 1:
-        log_event("solve_suboptimal", f"iteration limit (residuals: stationarity {solver.get('max_res_stat'):.1e}, "
-                                      f"inequality {solver.get('max_res_ineq'):.1e}) - using it anyway")
+        log_event("solve_suboptimal", f"iteration limit (residuals: stationarity {solver.residual('stat'):.1e}, "
+                                      f"inequality {solver.residual('ineq'):.1e}) - using it anyway")
     elif status != 0:
         log_event("solve_failed", f"hpipm status {status} - {horizon_growth(A)} - using the shifted previous plan")
         return None
