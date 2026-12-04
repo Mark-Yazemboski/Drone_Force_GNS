@@ -248,9 +248,12 @@ def motor_lag_rows(commands, speed_squared, dt, scale):
     #Returns the effective speeds (N, 4) and the per-step, per-rotor coefficients (each (N, 4)).
     commands = np.asarray(commands, dtype=float)
     end, average = motor_lag_factors(dt)
-    effective = np.zeros_like(commands)
-    for k in range(len(commands)):
-        effective[k], speed_squared = motor_step(speed_squared, commands[k], dt)
+    #motor_step over the horizon at once: s_k = end^k s_0 + (1 - end) sum_{j<k} end^(k-1-j) u_j^2
+    steps = np.arange(len(commands))
+    age = steps[:, None] - 1 - steps[None, :]
+    lag = np.where(age >= 0, end ** np.maximum(age, 0), 0.0)
+    speeds_squared = (end ** steps)[:, None] * speed_squared + (1.0 - end) * lag @ commands ** 2
+    effective = np.sqrt((1.0 - average) * commands ** 2 + average * speeds_squared)
 
     #omega^2 = (1 - average) u^2 + average s  ->  d_omega = (1 - average) u / omega du + average / (2 omega) ds
     #s_next = (1 - end) u^2 + end s           ->  ds_next = (1 - end) 2 u du + end ds,   with ds = scale z
@@ -274,8 +277,8 @@ def clean_jacobians(matrices):
     #All the horizon's matrices at once: (N, rows, columns)
     matrices = np.array(matrices, dtype=float)
     magnitude = np.abs(matrices)
-    row_max = magnitude.max(axis=-1, keepdims=True)
-    matrices[(magnitude < JACOBIAN_ZERO * row_max) | (magnitude < JACOBIAN_FLOOR)] = 0.0
+    threshold = np.maximum(JACOBIAN_ZERO * magnitude.max(axis=-1, keepdims=True), JACOBIAN_FLOOR)
+    matrices[magnitude < threshold] = 0.0
     return matrices
 
 
@@ -352,8 +355,9 @@ def riccati_doubling(A, B, Q, R, iterations=60, tolerance=1e-10):
     identity = np.eye(len(A))
     for _ in range(iterations):
         W = identity + G @ H
-        A_over_W = np.linalg.solve(W, A)
-        G = G + A @ np.linalg.solve(W, G) @ A.T
+        solved = np.linalg.solve(W, np.hstack([A, G]))
+        A_over_W, G_over_W = solved[:, :len(A)], solved[:, len(A):]
+        G = G + A @ G_over_W @ A.T
         H_next = H + A_over_W.T @ H @ A
         A = A @ A_over_W
         if not np.all(np.isfinite(H_next)):
@@ -454,6 +458,13 @@ def cross3(a, b):
     return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
 
 
+def cross_rows(a, b):
+    #np.cross along the last axis of (m, 3) arrays (either can be a single 3-vector), same overhead saving
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    return np.stack([a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1], a[..., 2] * b[..., 0] - a[..., 0] * b[..., 2],
+                     a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]], axis=-1)
+
+
 def quat_to_rot_matrix_batch(q):
     #(m, 4) [w, x, y, z] quaternions -> (m, 3, 3) rotation matrices (the same formula as quat_to_rot_matrix_np)
     w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
@@ -463,7 +474,15 @@ def quat_to_rot_matrix_batch(q):
 
 
 def stuck_push_rows(nominal_state, nominal_input, nominal_output, reference_trajectory, contact_sigma, n, params, N):
-    #All horizon steps at once (arrays over the steps); returns one row pair per push step
+    #One row pair per push step: (step, g_theta (2, 3), g_u (2, 4), constants (2,), scale)
+    steps, g_theta, g_u, constants, scale = stuck_push_arrays(nominal_state, nominal_input, nominal_output,
+                                                              reference_trajectory, contact_sigma, n, params, N)
+    return [(int(k), g_theta[i], g_u[i], constants[i], float(scale[i])) for i, k in enumerate(steps)]
+
+
+def stuck_push_arrays(nominal_state, nominal_input, nominal_output, reference_trajectory, contact_sigma, n, params, N):
+    #All horizon steps at once. Returns the push steps (m,), and for each one the force and swing rows' attitude
+    #gradients (m, 2, 3), input gradients (m, 2, 4) and constants (m, 2), and the push's scale (m,)
     in_plane = np.eye(3) - np.outer(n, n)
     weight = np.array([0.0, 0.0, -params["mass"] * params["gravity"]])
     k_f, mixer = params["k_f"], np.asarray(params["mixer"], dtype=float)
@@ -486,9 +505,9 @@ def stuck_push_rows(nominal_state, nominal_input, nominal_output, reference_traj
     keep = scale > 0.0
     steps, direction, scale = steps[keep], direction[keep], scale[keep]
     if len(steps) == 0:
-        return []
+        return steps, np.zeros((0, 2, 3)), np.zeros((0, 2, 4)), np.zeros((0, 2)), scale
 
-    R = quat_to_rot_matrix_batch(np.asarray([nominal_state[k][6:10] for k in steps], dtype=float))
+    R = quat_to_rot_matrix_batch(np.asarray(nominal_state, dtype=float)[steps, 6:10])
     b3 = R[:, :, 2]
     omega = np.asarray(nominal_input, dtype=float)[steps]
     thrusts = k_f * omega ** 2
@@ -498,23 +517,22 @@ def stuck_push_rows(nominal_state, nominal_input, nominal_output, reference_traj
     #Force row: the applied force (thrust + gravity) along the slide direction, minus the target, and its gradients
     #(see applied_force_row)
     thrust = thrusts.sum(axis=1)
-    force_theta = thrust[:, None] * np.cross(b3, direction)
+    force_theta = thrust[:, None] * cross_rows(b3, direction)
     force_u = np.einsum("mi,mi->m", direction, b3)[:, None] * thrust_per_speed
     force_constant = np.einsum("mi,mi->m", direction, thrust[:, None] * b3 + weight) - target
 
     #Swing row: moment about the pad, about the axis the push would swing the body around, as a force at the pad
-    axis = np.cross(n, direction)
+    axis = cross_rows(n, direction)
     world_moment = np.einsum("mij,mj->mi", R, thrusts @ moment_per_thrust.T)    # rotor part + thrust part
     com_from_pad = -R @ pad_offset                                              # world frame
     swing_constant = (np.einsum("mi,mi->m", axis, world_moment)
-                      + np.einsum("mi,mi->m", axis, np.cross(com_from_pad, weight)))
+                      + np.einsum("mi,mi->m", axis, cross_rows(com_from_pad, weight)))
     #attitude: the body-frame part rotates with R; gravity's part through com_from_pad = -R pad_offset
-    swing_theta = np.cross(world_moment, axis) + np.cross(com_from_pad, np.cross(weight, axis))
+    swing_theta = cross_rows(world_moment, axis) + cross_rows(com_from_pad, cross_rows(weight, axis))
     swing_u = np.einsum("mi,mij,jk->mk", axis, R, moment_per_thrust) * thrust_per_speed
 
-    return [(int(k), np.vstack([force_theta[i], swing_theta[i] / lever]), np.vstack([force_u[i], swing_u[i] / lever]),
-             np.array([force_constant[i], swing_constant[i] / lever]), float(scale[i]))
-            for i, k in enumerate(steps)]
+    return (steps, np.stack([force_theta, swing_theta / lever], axis=1), np.stack([force_u, swing_u / lever], axis=1),
+            np.stack([force_constant, swing_constant / lever], axis=1), scale)
 
 #The wall's in-plane axes: horizontal along the wall, and up the wall (same as the scenario generator and plots)
 def wall_axes(wall_normal_vector):
@@ -877,14 +895,16 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         return (nominal_input, np.array(nominal_output[:horizon_length + 1])) if return_plan else nominal_input
 
     #If the linearization produced NaN/inf anywhere, don't build the QP, fall back to the shifted plan
-    for name, matrices in [("A", A), ("B", B), ("C", C), ("D", D), ("output", nominal_output), ("state", nominal_state)]:
-        finite = np.isfinite(np.asarray(matrices, dtype=float)).reshape(len(matrices), -1).all(axis=1)
+    arrays = dict(A=A, B=B, C=C, D=D, output=nominal_output, state=nominal_state)
+    for name, matrices in arrays.items():
+        arrays[name] = matrices = np.asarray(matrices, dtype=float)
+        finite = np.isfinite(matrices).reshape(len(matrices), -1).all(axis=1)
         if not finite.all():
             log_event("nan_linearization", f"{name}[{int(np.argmin(finite))}] - using the shifted previous plan")
             last_timing["qp_total"] = timer() - call_start
             return fallback()
 
-    A, B, C, D = clean_jacobians(A), clean_jacobians(B), clean_jacobians(C), clean_jacobians(D)
+    A, B, C, D = (clean_jacobians(arrays[name]) for name in "ABCD")
 
     build_start = timer()
     N = horizon_length
@@ -964,15 +984,14 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         rows[:, Z] = g_u * omega_from_z[steps]
         return rows
 
-    push_rows = stuck_push_rows(nominal_state, effective_input, nominal_output, reference_trajectory,
-                                contact_sigma, n, model_params, N)
-    if push_rows:
+    push_steps, push_theta, push_u, push_constants, push_scale = stuck_push_arrays(
+        nominal_state, effective_input, nominal_output, reference_trajectory, contact_sigma, n, model_params, N)
+    if len(push_steps):
         #Two rows per push step: force, swing
-        steps = np.repeat([row[0] for row in push_rows], 2)
-        scales = np.repeat([row[4] for row in push_rows], 2)
-        qp.cost(steps, wrench_rows(steps, np.vstack([row[1] for row in push_rows]), np.vstack([row[2] for row in push_rows])),
-                np.concatenate([row[3] for row in push_rows]), PUSH_WEIGHT * scales)
-        print(f"  push active at {len(push_rows)} of {N} steps (mean scale {scales.mean():.2f})")
+        steps = np.repeat(push_steps, 2)
+        qp.cost(steps, wrench_rows(steps, push_theta.reshape(-1, 3), push_u.reshape(-1, 4)), push_constants.ravel(),
+                PUSH_WEIGHT * np.repeat(push_scale, 2))
+        print(f"  push active at {len(push_steps)} of {N} steps (mean scale {push_scale.mean():.2f})")
 
     pull_rows = pull_off_rows(nominal_state, effective_input, reference_trajectory, contact_gate, n, model_params, N)
     if pull_rows:
