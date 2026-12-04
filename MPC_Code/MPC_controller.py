@@ -88,6 +88,10 @@ PUSH_WEIGHT     = 1 / 0.1**2    # 0.1 N, for both the push force and the swing (
 PUSH_MARGIN     = 2.0           # over the friction limit; the learned mu (~0.33) is below MuJoCo's 0.4, and the push is one
                                 # cost among several, so the drone delivers less than the target
 SLIDE_MIN_SPEED = 0.01          # m/s, wanted in-plane speed above this counts as a slide
+#Which normal force sizes the push target: False = the plan's (nominal) normal force; True = the larger of that and
+#the reference's. With the plan's, a sagging normal force shrinks the push with it: stuck in the vertical slide, the
+#plan let F_n drift from 1.0 to ~0.45 N and the push target followed, so the pad stayed stuck and fell behind
+PUSH_FORCE_FROM_REFERENCE = False
 
 #Pulling the pad off: where the reference releases (no contact, moving away from the wall) but the plan still has
 #the pad touching, the force the drone applies away from the wall is pushed toward PULL_OFF_FORCE (weighted like the
@@ -519,7 +523,10 @@ def stuck_push_arrays(nominal_state, nominal_input, nominal_output, reference_tr
     omega = np.asarray(nominal_input, dtype=float)[steps]
     thrusts = k_f * omega ** 2
     thrust_per_speed = 2 * k_f * omega
-    target = PUSH_MARGIN * params["mu"] * np.maximum(outputs[steps, 0], 0.0)
+    normal_force = np.maximum(outputs[steps, 0], 0.0)
+    if PUSH_FORCE_FROM_REFERENCE:
+        normal_force = np.maximum(normal_force, np.asarray(reference_trajectory["normal_force"][:N])[steps])
+    target = PUSH_MARGIN * params["mu"] * normal_force
 
     #Force row: the applied force (thrust + gravity) along the slide direction, minus the target, and its gradients
     #(see applied_force_row)

@@ -10,7 +10,7 @@ import json
 #The MPC itself, and its weights and limits (they live with the controller; imported here for settings.json)
 from MPC_controller import mpc_control, mpc_control_batched, STATE_SIZE, INPUT_SIZE, \
     MOTOR_MIN, MOTOR_MAX, MOTOR_RATE_LIM, INPUT_TRUST_REGION, CONTACT_MAX_DIST, ROTOR_MIN_DIST, ROLL_LIM, PITCH_LIM, \
-    POSITION_WEIGHT, VELOCITY_WEIGHT, ANG_VEL_WEIGHT, NORMAL_FORCE_WEIGHT, \
+    POSITION_WEIGHT, VELOCITY_WEIGHT, ANG_VEL_WEIGHT, \
     INPUT_RATE_TOLERANCE, SLACK_WEIGHT_CONTACT_DISTANCE, SLACK_WEIGHT_APPROACH
 import warnings
 from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_effective_speeds
@@ -80,6 +80,22 @@ HPIPM_WARM_START = True
 MPC_controller.HPIPM_MODE = HPIPM_MODE
 MPC_controller.HPIPM_PARTIAL_CONDENSING = HPIPM_PARTIAL_CONDENSING
 MPC_controller.HPIPM_WARM_START = HPIPM_WARM_START
+
+#Contact tuning (overrides MPC_controller's defaults, so different values can run side by side; see MPC_controller.py)
+#   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force (default 1 / 0.3^2)
+#   PUSH_WEIGHT, PUSH_MARGIN: how hard the stuck push asks for PUSH_MARGIN * mu * F_n along the slide (1 / 0.1^2, 2.0)
+#   PUSH_FORCE_FROM_REFERENCE: size the push from max(planned, reference) F_n instead of the planned F_n (False)
+#   CATCH_UP_TIME: the push's wanted speed closes the in-plane position error over this time, s (0.5)
+NORMAL_FORCE_WEIGHT = 1 / 0.3**2
+PUSH_WEIGHT = 1 / 0.1**2
+PUSH_MARGIN = 2.0
+PUSH_FORCE_FROM_REFERENCE = False
+CATCH_UP_TIME = 0.5
+MPC_controller.NORMAL_FORCE_WEIGHT = NORMAL_FORCE_WEIGHT
+MPC_controller.PUSH_WEIGHT = PUSH_WEIGHT
+MPC_controller.PUSH_MARGIN = PUSH_MARGIN
+MPC_controller.PUSH_FORCE_FROM_REFERENCE = PUSH_FORCE_FROM_REFERENCE
+MPC_controller.CATCH_UP_TIME = CATCH_UP_TIME
 
 #Number of CPU cores to use: what Slurm gave this job on Roar, or every core on a normal PC
 NUM_CORES = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count()))
@@ -232,7 +248,8 @@ settings = dict(
                  rod_pitch=MPC_controller.ROD_PITCH_WEIGHT,
                  angular_velocity=ANG_VEL_WEIGHT, normal_force=NORMAL_FORCE_WEIGHT,
                  input_tolerance=MPC_controller.INPUT_TOLERANCE, yaw_input_factor=MPC_controller.YAW_INPUT_FACTOR,
-                 input_rate_tolerance=INPUT_RATE_TOLERANCE, push_margin=MPC_controller.PUSH_MARGIN,
+                 input_rate_tolerance=INPUT_RATE_TOLERANCE, push_margin=PUSH_MARGIN, push_weight=PUSH_WEIGHT,
+                 push_force_from_reference=PUSH_FORCE_FROM_REFERENCE, catch_up_time=CATCH_UP_TIME,
                  motor_tau=MPC_controller.MOTOR_TAU, terminal_weight=MPC_controller.TERMINAL_WEIGHT),
     slack_weights=dict(contact_distance=SLACK_WEIGHT_CONTACT_DISTANCE, approach=SLACK_WEIGHT_APPROACH),
     qp_solver=QP_SOLVER, hpipm_mode=HPIPM_MODE, hpipm_partial_condensing=HPIPM_PARTIAL_CONDENSING,
