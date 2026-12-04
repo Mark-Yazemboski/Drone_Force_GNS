@@ -1257,29 +1257,70 @@ HPIPM_MODES = dict(speed_abs=0, speed=1, balance=2, robust=3)
 
 
 class HpipmCalls:
-    #Passes numbers into an HPIPM problem, and reads its solution, through HPIPM's C functions directly. The Python
-    #wrapper's set()/get() do several conversions and checks per call, which add up over the ~400 calls per MPC step.
+    #Passes numbers into an HPIPM problem, and reads its solution, through HPIPM's C functions directly (the Python
+    #wrapper's set()/get() do several conversions and checks per call, and there would be ~400 calls per MPC step)
     def __init__(self, problem, solution):
         library = CDLL("libhpipm.so")
-        self.set_function = library.d_ocp_qp_set
-        self.set_function.argtypes = [c_char_p, c_int, c_void_p, c_void_p]
         self.get_functions = dict(x=library.d_ocp_qp_sol_get_x, u=library.d_ocp_qp_sol_get_u)
         for function in self.get_functions.values():
             function.argtypes = [c_int, c_void_p, c_void_p]
+        self.set_all_function = library.d_ocp_qp_set_all_rowmaj
+        self.set_all_function.argtypes = [c_void_p] * 27
+        self.lg_mask_function, self.ug_mask_function = library.d_ocp_qp_set_lg_mask, library.d_ocp_qp_set_ug_mask
+        for function in (self.lg_mask_function, self.ug_mask_function):
+            function.argtypes = [c_int, c_void_p, c_void_p]
         self.problem, self.solution = problem.qp_struct, solution.qp_sol_struct
-        self.fields = {}
-
-    def set(self, field, value, k):
-        #value: a vector, or a matrix (HPIPM takes matrices column by column)
-        if field not in self.fields:
-            self.fields[field] = field.encode()
-        value = np.asfortranarray(value, dtype=np.float64)
-        self.set_function(self.fields[field], k, value.ctypes.data, self.problem)
 
     def get(self, field, k, size):
         value = np.empty(size)
         self.get_functions[field](k, self.solution, value.ctypes.data)
         return value
+
+    def set_all(self, A, B, lbu, ubu, Q, S, R, q, r, C, D, lg, ug, lg_mask, ug_mask, zl, constraint_counts,
+                soft_counts):
+        #Every step's numbers in one call (d_ocp_qp_set_all_rowmaj) instead of ~400 set() calls, plus the constraint
+        #masks, which it doesn't cover. Each field is one array with the steps stacked (row-major), and HPIPM gets a
+        #pointer to each step's part. A, B, lbu, ubu: steps 0..N-1; Q, S, R, q, r: steps 0..N; C, D, lg, ug and the
+        #masks: all constraint rows in step order (constraint_counts per step); zl: the soft rows' weights
+        #(soft_counts per step). Parts a step doesn't have (no state at step 0, no input at step N) aren't read
+        N = len(A)
+        steps = N + 1
+        ns, nu = Q.shape[1], R.shape[1]
+        rows, softs = np.asarray(constraint_counts), np.asarray(soft_counts)
+        kept = []    #every array HPIPM reads from has to stay alive until the call
+
+        def per_step(array, sizes):
+            #Pointers to each step's part of a stacked array. sizes: each step's number of entries
+            array = np.ascontiguousarray(array, dtype=np.float64)
+            offsets = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.uint64)
+            pointers = np.uint64(array.ctypes.data) + np.uint64(8) * offsets
+            kept.extend([array, pointers])
+            return pointers
+
+        def same(array):
+            #A pointer to the same array for every step
+            pointers = np.full(steps, array.ctypes.data, dtype=np.uint64)
+            kept.extend([array, pointers])
+            return pointers
+
+        zeros = np.zeros(max(ns, softs.max(initial=0)))
+        no_bounds = np.zeros(1, dtype=np.int32)
+        inputs = np.arange(nu, dtype=np.int32)
+        fields = [per_step(A, np.full(N, ns * ns)), per_step(B, np.full(N, ns * nu)), same(zeros),
+                  per_step(Q, np.full(steps, ns * ns)), per_step(S, np.full(steps, nu * ns)),
+                  per_step(R, np.full(steps, nu * nu)), per_step(q, np.full(steps, ns)), per_step(r, np.full(steps, nu)),
+                  same(no_bounds), same(zeros), same(zeros),                     #no state bounds
+                  same(inputs), per_step(lbu, np.full(N, nu)), per_step(ubu, np.full(N, nu)),
+                  per_step(C, rows * ns), per_step(D, rows * nu), per_step(lg, rows), per_step(ug, rows),
+                  same(zeros), same(zeros), per_step(zl, softs), per_step(zl, softs)]
+        #idxs and idxs_rev: None keeps the soft rows set up in hpipm_setup; then the slacks' lower bounds (zero)
+        self.set_all_function(*[pointers.ctypes.data for pointers in fields], None, None,
+                              same(zeros).ctypes.data, same(zeros).ctypes.data, self.problem)
+
+        lg_mask_pointers, ug_mask_pointers = per_step(lg_mask, rows), per_step(ug_mask, rows)
+        for k in np.flatnonzero(rows):
+            self.lg_mask_function(int(k), int(lg_mask_pointers[k]), self.problem)
+            self.ug_mask_function(int(k), int(ug_mask_pointers[k]), self.problem)
 
 
 class HpipmSolver:
@@ -1461,45 +1502,27 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
     input_matrix[:, PREVIOUS_DU] = np.eye(nu)
     state_matrix *= state_scale / state_scale[:, None]
     input_matrix *= HPIPM_INPUT_SCALE / state_scale[:, None]
-    for k in range(N):
-        if k > 0:
-            calls.set("A", state_matrix[k], k)
-        calls.set("B", input_matrix[k], k)
-        calls.set("lbu", du_lower[k] / HPIPM_INPUT_SCALE, k)
-        calls.set("ubu", du_upper[k] / HPIPM_INPUT_SCALE, k)
+    #Costs: sum w (row xi + c)^2 = xi^T (2 R^T W R) xi / 2 + (2 R^T W c)^T xi + const, per step
+    hessian = np.empty((N + 1, STAGE_WIDTH, STAGE_WIDTH))
+    gradient = np.empty((N + 1, STAGE_WIDTH))
+    for k, rows in enumerate(cost_by_step):
+        hessian[k] = 2.0 * cost_rows[rows].T @ weighted_rows[rows]
+        gradient[k] = 2.0 * weighted_rows[rows].T @ cost_constants[rows]
 
-    for k in range(N + 1):
-        #Costs: sum w (row xi + c)^2 = xi^T (2 R^T W R) xi / 2 + (2 R^T W c)^T xi + const
-        rows = cost_by_step[k]
-        hessian = 2.0 * cost_rows[rows].T @ weighted_rows[rows]
-        gradient = 2.0 * weighted_rows[rows].T @ cost_constants[rows]
-        if k > 0:
-            calls.set("Q", hessian[:ns, :ns], k)
-            calls.set("q", gradient[:ns], k)
-        if k < N:
-            calls.set("R", hessian[DU, DU], k)
-            calls.set("r", gradient[DU], k)
-            if k > 0:
-                calls.set("S", hessian[DU, :ns], k)
+    #Constraints: lower <= C state + D input <= upper, with a side switched off where it's +-inf or the row
+    #doesn't apply at this MPC step. Rows in step order, so each step's rows sit together
+    rows = np.concatenate(constraint_by_step)
+    lower_on = np.isfinite(lower[rows]) & active[rows]
+    upper_on = np.isfinite(upper[rows]) & active[rows]
+    soft = slack_weight[rows] > 0
 
-        #Constraints: lower <= C state + D input <= upper, with a side switched off where it's +-inf or the row
-        #doesn't apply at this MPC step
-        rows = constraint_by_step[k]
-        if len(rows) == 0:
-            continue
-        if k > 0:
-            calls.set("C", constraint_rows[rows, :ns], k)
-        if k < N:
-            calls.set("D", constraint_rows[rows][:, DU], k)
-        lower_on = np.isfinite(lower[rows]) & active[rows]
-        upper_on = np.isfinite(upper[rows]) & active[rows]
-        calls.set("lg", np.where(lower_on, lower[rows], 0.0), k)
-        calls.set("ug", np.where(upper_on, upper[rows], 0.0), k)
-        calls.set("lg_mask", lower_on.astype(float), k)
-        calls.set("ug_mask", upper_on.astype(float), k)
-        if len(soft_rows[k]):
-            calls.set("zl", slack_weight[rows][soft_rows[k]], k)
-            calls.set("zu", slack_weight[rows][soft_rows[k]], k)
+    calls.set_all(
+        A=state_matrix, B=input_matrix, lbu=du_lower / HPIPM_INPUT_SCALE, ubu=du_upper / HPIPM_INPUT_SCALE,
+        Q=hessian[:, :ns, :ns], S=hessian[:, DU, :ns], R=hessian[:, DU, DU], q=gradient[:, :ns], r=gradient[:, DU],
+        C=constraint_rows[rows, :ns], D=constraint_rows[rows][:, DU],
+        lg=np.where(lower_on, lower[rows], 0.0), ug=np.where(upper_on, upper[rows], 0.0),
+        lg_mask=lower_on.astype(float), ug_mask=upper_on.astype(float), zl=slack_weight[rows][soft],
+        constraint_counts=[len(rows) for rows in constraint_by_step], soft_counts=[len(rows) for rows in soft_rows])
 
     solve_start = timer()
     last_timing["qp_setup"] = solve_start - setup_start
