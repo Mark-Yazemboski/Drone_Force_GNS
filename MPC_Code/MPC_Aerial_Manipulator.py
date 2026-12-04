@@ -221,7 +221,7 @@ MPC_dt = GNN_trained_dt*MPC_dt_multiple
 simulation_dt = MPC_dt
 
 #Sets the MPC horizon length
-Horizon_length = 25
+Horizon_length = 20
 
 #Saves the settings this run used, so the results can be matched to them later
 settings = dict(
