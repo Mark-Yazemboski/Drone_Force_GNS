@@ -239,6 +239,18 @@ def motor_map(commands, speed_squared, dt):
     return effective, drop_small(matrix)
 
 
+def motor_effective_speeds(commands, speed_squared, dt):
+    #The effective rotor speeds over a horizon of commands (N, 4), from the squared speeds now (4,): motor_step over
+    #the whole horizon at once, with s_k = end^k s_0 + (1 - end) sum_{j<k} end^(k-1-j) u_j^2
+    commands = np.asarray(commands, dtype=float)
+    end, average = motor_lag_factors(dt)
+    steps = np.arange(len(commands))
+    age = steps[:, None] - 1 - steps[None, :]
+    lag = np.where(age >= 0, end ** np.maximum(age, 0), 0.0)
+    speeds_squared = (end ** steps)[:, None] * speed_squared + (1.0 - end) * lag @ commands ** 2
+    return np.sqrt((1.0 - average) * commands ** 2 + average * speeds_squared)
+
+
 def motor_lag_rows(commands, speed_squared, dt, scale):
     #The motor lag as a recursion for the QP, linearized about these commands (N, 4), from the squared speeds now (4,).
     #z_k is the deviation of the lag state (the squared speed at the start of step k), divided by scale (4,) so it's
@@ -248,12 +260,7 @@ def motor_lag_rows(commands, speed_squared, dt, scale):
     #Returns the effective speeds (N, 4) and the per-step, per-rotor coefficients (each (N, 4)).
     commands = np.asarray(commands, dtype=float)
     end, average = motor_lag_factors(dt)
-    #motor_step over the horizon at once: s_k = end^k s_0 + (1 - end) sum_{j<k} end^(k-1-j) u_j^2
-    steps = np.arange(len(commands))
-    age = steps[:, None] - 1 - steps[None, :]
-    lag = np.where(age >= 0, end ** np.maximum(age, 0), 0.0)
-    speeds_squared = (end ** steps)[:, None] * speed_squared + (1.0 - end) * lag @ commands ** 2
-    effective = np.sqrt((1.0 - average) * commands ** 2 + average * speeds_squared)
+    effective = motor_effective_speeds(commands, speed_squared, dt)
 
     #omega^2 = (1 - average) u^2 + average s  ->  d_omega = (1 - average) u / omega du + average / (2 omega) ds
     #s_next = (1 - end) u^2 + end s           ->  ds_next = (1 - end) 2 u du + end ds,   with ds = scale z

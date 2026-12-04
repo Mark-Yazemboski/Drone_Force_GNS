@@ -111,6 +111,7 @@ class Drone_Dynamics:
         #recorded graphs (one per horizon length)
         self._graph_names = set()
         self._graphs = {}
+        self._packed_shapes = {}
         self._gpu_step = None
 
         #Analytic derivatives for everything outside the networks (enable with analytic_jacobians = True;
@@ -171,6 +172,8 @@ class Drone_Dynamics:
         if rollout and compile_rollout:
             self._gpu_step = torch.compile(self.rollout_step, dynamic=False)
             self._graph_names.add("rollout_compiled")
+        if rollout and jacobians:
+            self._graph_names.add("rollout_linearize")
 
     def rollout_graph_on(self):
         #Whether the rollout is running as a CUDA graph (compiled or not)
@@ -585,19 +588,55 @@ class Drone_Dynamics:
         return torch.stack(states), torch.stack(outputs)
 
 
+    def rollout_and_linearize(self, state_vector, input_sequence, MPC_dt_multiple):
+        #The rollout (with outputs) and linearize_horizon (with the final outputs) as ONE CUDA graph, with everything
+        #copied to the CPU in one transfer: one replay instead of two, no wait between them, and one copy instead of
+        #one per array. Only once both separate graphs are recorded and checked (so the first MPC update goes the
+        #normal way); the merged graph is then checked against running the same thing normally on its first call.
+        #Returns numpy arrays: nominal states (N+1, 19), outputs (N+1, 17, the last one the final state's, without
+        #normal force), A, B, C, D (C has N+1 entries); None when it isn't available (the caller does it separately).
+        recorded = {key[0] for key in self._graphs}
+        if ("rollout_linearize" not in self._graph_names or "jacobians" not in recorded
+                or not {"rollout", "rollout_compiled"} & recorded & self._graph_names):
+            return None
+        packed = self.run_graphed("rollout_linearize", self.rollout_linearize_packed, (state_vector, input_sequence),
+                                  (MPC_dt_multiple,))
+        if packed is None:
+            return None
+        flat = packed[0].cpu().numpy()
+        shapes = self._packed_shapes[len(input_sequence)]
+        sizes = [int(np.prod(shape)) for shape in shapes]
+        return [part.reshape(shape) for part, shape in zip(np.split(flat, np.cumsum(sizes)[:-1]), shapes)]
+
+    def rollout_linearize_packed(self, state_vector, input_sequence, MPC_dt_multiple):
+        #What rollout_and_linearize records: the rollout and the Jacobians the same way the separate calls do them,
+        #packed into one flat tensor (the parts' shapes kept in self._packed_shapes, by horizon length)
+        step = self._gpu_step if "rollout_compiled" in self._graph_names else None
+        states, outputs = self.rollout_plain(state_vector, input_sequence, MPC_dt_multiple, step=step)
+        A, B, C, D, _, jacobian_outputs = self.jacobian_function(MPC_dt_multiple)(states, input_sequence,
+                                                                                   MPC_dt_multiple, True)
+        parts = (states, torch.cat([outputs, jacobian_outputs[-1:]]), A, B, C, D)
+        self._packed_shapes[len(input_sequence)] = [tuple(part.shape) for part in parts]
+        return (torch.cat([part.reshape(-1) for part in parts]),)
+
+    def jacobian_function(self, MPC_dt_multiple):
+        #The analytic version only covers one model step per MPC step
+        if self.analytic_jacobians and MPC_dt_multiple == 1:
+            return self.horizon_jacobians_analytic
+        return self.horizon_jacobians
+
     def linearize_horizon(self, nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs=False):
         #Linearizes the dynamics about every step of the horizon at once (compiled if enable_compile was called).
         #The compiled results are copied out, since CUDA graphs reuse their output memory on the next call.
         arguments = (nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs)
         #The analytic version only covers one model step per MPC step. Its first call is checked against the full
         #autograd version, and it's turned off if they differ.
-        use_analytic = self.analytic_jacobians and MPC_dt_multiple == 1
-        if use_analytic and not self._analytic_checked:
+        if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:
             self._analytic_checked = True
             if not matches_reference("analytic Jacobians", self.horizon_jacobians_analytic(*arguments),
                                      self.horizon_jacobians(*arguments)):
-                self.analytic_jacobians = use_analytic = False
-        jacobians = self.horizon_jacobians_analytic if use_analytic else self.horizon_jacobians
+                self.analytic_jacobians = False
+        jacobians = self.jacobian_function(MPC_dt_multiple)
         graphed = self.run_graphed("jacobians", jacobians, (nominal_states, input_sequence),
                                    (MPC_dt_multiple, with_final_outputs))
         if graphed is not None:

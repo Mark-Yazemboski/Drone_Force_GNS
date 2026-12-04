@@ -13,7 +13,7 @@ from MPC_controller import mpc_control, mpc_control_batched, STATE_SIZE, INPUT_S
     POSITION_WEIGHT, VELOCITY_WEIGHT, ANG_VEL_WEIGHT, NORMAL_FORCE_WEIGHT, \
     INPUT_RATE_TOLERANCE, SLACK_WEIGHT_CONTACT_DISTANCE, SLACK_WEIGHT_APPROACH
 import warnings
-from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_map
+from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_effective_speeds
 import MPC_controller
 from utilities import quat_to_rot_matrix_np
 
@@ -374,7 +374,7 @@ for time_step in t:
         rollout_input_sequence = np.array(list(input_sequence[1:]) + [input_sequence[-1]])
 
         #The rotor speeds the model sees for those commands, after the motor lag
-        effective_input_sequence, _ = motor_map(rollout_input_sequence, motor_speed_squared, MPC_dt)
+        effective_input_sequence = motor_effective_speeds(rollout_input_sequence, motor_speed_squared, MPC_dt)
 
         #Nominal trajectory and outputs over the horizon from the shifted plan (sequential, batch of 1, no gradients;
         #on the CPU, or on the GPU as a CUDA graph)
@@ -382,29 +382,43 @@ for time_step in t:
         timing_history["reference"][time_step_index] = section_start - mpc_start
         torch_state = torch.as_tensor(state_vector_current, dtype=torch.float32, device=rollout_model.device)
         torch_inputs = torch.as_tensor(effective_input_sequence, dtype=torch.float32, device=rollout_model.device)
-        nominal_states, nominal_outputs = rollout_model.rollout(torch_state, torch_inputs, MPC_dt_multiple,
-                                                                with_outputs=True)    # (N+1, 19), (N, 17)
-        if rollout_model is model and not model.rollout_graph_on():
-            #The GPU rollout is only fast as a graph; if its graph failed, go back to the compiled CPU rollout
-            print("rollout CUDA graph is off - running the rollout on the CPU from here on")
-            rollout_model = model_cpu
-        rollout_time = timer(device) - section_start
 
-        #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian), plus the output rows of the
-        #horizon's final state in the same batch (C has N+1 entries, final_outputs[-1] is the final state's outputs)
-        section_start = timer(device)
-        A_all, B_all, C_all, D_all, _, final_outputs = model.linearize_horizon(
-            nominal_states.to(device), torch_inputs.to(device), MPC_dt_multiple, with_final_outputs=True)
-        linearize_time = timer(device) - section_start
+        #On the GPU with both graphs on: the rollout and the linearization as one CUDA graph, copied to numpy in one
+        #transfer (from the second MPC update on; its time is all under "rollout", and "linearize" is 0)
+        merged = model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple) if rollout_model is model else None
+        if merged is not None:
+            nominal_states, nominal_outputs, A_all, B_all, C_all, D_all = merged
+            rollout_time, linearize_time = timer(device) - section_start, 0.0
+            section_start = timer(device)
+        else:
+            nominal_states, nominal_outputs = rollout_model.rollout(torch_state, torch_inputs, MPC_dt_multiple,
+                                                                    with_outputs=True)    # (N+1, 19), (N, 17)
+            if rollout_model is model and not model.rollout_graph_on():
+                #The GPU rollout is only fast as a graph; if its graph failed, go back to the compiled CPU rollout
+                print("rollout CUDA graph is off - running the rollout on the CPU from here on")
+                rollout_model = model_cpu
+            rollout_time = timer(device) - section_start
+
+            #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian), plus the output rows of
+            #the horizon's final state in the same batch (C has N+1 entries, final_outputs[-1] is the final state's)
+            section_start = timer(device)
+            A_all, B_all, C_all, D_all, _, final_outputs = model.linearize_horizon(
+                nominal_states.to(device), torch_inputs.to(device), MPC_dt_multiple, with_final_outputs=True)
+            linearize_time = timer(device) - section_start
+            section_start = timer(device)
+            nominal_outputs = torch.cat([nominal_outputs.to(device), final_outputs[-1:]])
+            if rollout_model is model:
+                #Records (and checks) the merged graph now, during the first update, which is left out of the timing
+                #anyway; returns None again if it can't be used
+                model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple)
 
         #Lists of numpy arrays, one entry per horizon step, the way mpc_control expects them
-        section_start = timer(device)
         A_list = list(to_np(A_all))
         B_list = list(to_np(B_all))
         C_list = list(to_np(C_all))
         D_list = list(to_np(D_all))
         nom_states = list(to_np(nominal_states))
-        nom_outputs = list(to_np(nominal_outputs)) + [to_np(final_outputs[-1])]
+        nom_outputs = list(to_np(nominal_outputs))
         timing_history["rollout"][time_step_index] = rollout_time
         timing_history["linearize"][time_step_index] = linearize_time
         timing_history["outputs_copy"][time_step_index] = timer(device) - section_start
