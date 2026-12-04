@@ -61,6 +61,7 @@ JACOBIAN_COMPILE_MODE = "default"
 GRAPH_JACOBIANS = True
 GRAPH_ROLLOUT = True       #True: the rollout runs on the GPU as a CUDA graph instead of the compiled CPU rollout
 COMPILE_GRAPH_ROLLOUT = True   #compile the GPU rollout step first (fused kernels, ~1 min at startup), then record it
+GRAPH_WARMUP_REPLAYS = 30      #replays of the graph during the first update, so the GPU is up to speed after it
 
 #Analytic derivatives for the integrator, state error and outputs: autograd only goes through the force part with
 #the networks (fewer GPU kernels). Only for MPC_dt_multiple = 1. The first call is checked against full autograd.
@@ -409,8 +410,10 @@ for time_step in t:
             nominal_outputs = torch.cat([nominal_outputs.to(device), final_outputs[-1:]])
             if rollout_model is model:
                 #Records (and checks) the merged graph now, during the first update, which is left out of the timing
-                #anyway; returns None again if it can't be used
-                model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple)
+                #anyway; returns None again if it can't be used. The extra replays bring the GPU up to speed: after
+                #the CPU-only startup its first replays ran ~60% slower (22 ms instead of 13-14 ms for ~7 updates)
+                for _ in range(GRAPH_WARMUP_REPLAYS + 1):
+                    model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple)
 
         #Lists of numpy arrays, one entry per horizon step, the way mpc_control expects them
         A_list = list(to_np(A_all))
