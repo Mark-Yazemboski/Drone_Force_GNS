@@ -87,19 +87,29 @@ MPC_controller.HPIPM_WARM_START = HPIPM_WARM_START
 #   "rates": collective thrust + body rates [T, p, q, r], which a PX4-style inner loop (inner_loop.py) turns into rotor
 #            thrusts every INNER_LOOP_DT in the sim. The MPC predicts through the same loop (once per MPC step).
 #RATE_GAIN: the rate loop's gain per body axis (1/s); 20 gave ~60-85 ms to 63% with 5-8% overshoot in MuJoCo with the
-#25 ms motor lag. The thrust + rate input settings (tolerances, limits, trust region) are in MPC_controller.py.
+#25 ms motor lag. Yaw is softer (8): yaw authority is only the rotors' drag torque, and at 20 the yaw loop saturated
+#the rotors while sliding sideways (horizontal seeds 7 and 42 crashed at 20, tracked to ~5 mm at 8).
+#The thrust + rate input settings (tolerances, limits, trust region) are in MPC_controller.py.
 CONTROL_INPUT = "rates"
-RATE_GAIN = (20.0, 20.0, 20.0)
+RATE_GAIN = (20.0, 20.0, 8.0)
 INNER_LOOP_DT = 0.002
+
+#FRICTION_MARGIN: the MPC plans with the model's friction (contact forces along the wall) scaled by this, and sizes
+#the push with mu scaled by it too. The model learned mu ~0.32-0.35 against MuJoCo's 0.40, so its friction ran 10% low
+#to 5% high; sliding sideways on the quad needs ~all its yaw torque, and 10% too little friction in the plan meant the
+#plan thought it had yaw to spare when it didn't (horizontal seed 1234). 1 = the model as learned.
+FRICTION_MARGIN = 1.2
 
 #Contact tuning (overrides MPC_controller's defaults, so different values can run side by side; see MPC_controller.py)
 #   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force
 #   PUSH_WEIGHT, PUSH_MARGIN: how hard the stuck push asks for PUSH_MARGIN * mu * F_n along the slide
 #   PUSH_FORCE_FROM_REFERENCE: size the push from max(planned, reference) F_n instead of the planned F_n
 #   CATCH_UP_TIME: the push's wanted speed closes the in-plane position error over this time, s
-#Dec 2026 vertical-slide test (seeds 1234, 42): the 0.15 N force tolerance plus the reference-sized push stopped the
-#pad lifting off mid-slide (force RMS 0.41 -> 0.16 N, pad RMS 21.5 -> 12.6 mm on seed 1234)
-NORMAL_FORCE_WEIGHT = 1 / 0.15**2
+#Dec 2026 vertical-slide test (seeds 1234, 42), rotor-speed commands: the 0.15 N force tolerance plus the
+#reference-sized push stopped the pad lifting off mid-slide (force RMS 0.41 -> 0.16 N, pad RMS 21.5 -> 12.6 mm on 1234).
+#With thrust + rate commands 0.3 N is better: vertical 1234 went 2.8 -> 1.5 mm, 0.15 -> 0.10 N, and horizontal 1234
+#survives the slide (the MPC can give up some force when yaw runs out). For rotor-speed runs, use 1 / 0.15**2.
+NORMAL_FORCE_WEIGHT = 1 / 0.3**2
 PUSH_WEIGHT = 1 / 0.1**2
 PUSH_MARGIN = 2.0
 PUSH_FORCE_FROM_REFERENCE = True
@@ -200,6 +210,7 @@ if COMPILE_ROLLOUT:
 if COMPILE_JACOBIANS:
     model.enable_compile(rollout=False, jacobians=True, jacobian_mode=JACOBIAN_COMPILE_MODE)
 model.analytic_jacobians = ANALYTIC_JACOBIANS
+model.friction_margin = model_cpu.friction_margin = FRICTION_MARGIN
 if GRAPH_JACOBIANS or GRAPH_ROLLOUT:
     model.enable_cuda_graphs(jacobians=GRAPH_JACOBIANS, rollout=GRAPH_ROLLOUT, compile_rollout=COMPILE_GRAPH_ROLLOUT)
 
@@ -271,7 +282,7 @@ settings = dict(
     name=Run_Name, seed=seed,
     model_path=str(Trained_model_path), contact_cutoff_gap=CONTACT_CUTOFF_GAP,
     simulation_dt=simulation_dt, MPC_dt_multiple=MPC_dt_multiple, horizon_length=Horizon_length,
-    control_input=CONTROL_INPUT, rate_gain=list(RATE_GAIN), inner_loop_dt=INNER_LOOP_DT,
+    control_input=CONTROL_INPUT, rate_gain=list(RATE_GAIN), inner_loop_dt=INNER_LOOP_DT, friction_margin=FRICTION_MARGIN,
     command_tolerance=MPC_controller.COMMAND_TOLERANCE.tolist(),
     command_change_tolerance=MPC_controller.COMMAND_CHANGE_TOLERANCE.tolist(),
     command_change_limit=MPC_controller.COMMAND_CHANGE_LIMIT.tolist(),
@@ -358,7 +369,7 @@ timing_history = {name: np.full(len(t) + 1, np.nan) for name in TIMING_NAMES}
 
 #Model values for the push that breaks a stuck pad loose
 model_params = dict(k_f=model.motor_kf, mass=model.mass, gravity=float(model.cfg.gravity),
-                    mu=model.friction_mu, contact_radius=float(model.cfg.pad_contact_radius), dt=MPC_dt,
+                    mu=model.friction_mu * FRICTION_MARGIN, contact_radius=float(model.cfg.pad_contact_radius), dt=MPC_dt,
                     mixer=model.thrust_mixer(), pad_offset=model.pad_offset.cpu().numpy())
 
 #The motors' squared speeds right now (thrust / k_f), tracked through the lag from the commands sent.

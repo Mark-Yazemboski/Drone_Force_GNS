@@ -95,6 +95,9 @@ class Drone_Dynamics:
         self.motor_kf = float(self.model.params.k_f)
         self.motor_km = float(self.model.params.k_m)        
         self.friction_mu = float(torch.exp(checkpoint["phys"]["log_mu"]))     #learned friction coefficient
+        #Scales the model's friction (the contact forces along the wall) for planning; 1 = as learned. A margin above 1
+        #makes the MPC plan for more friction than the model predicts (set by the run file's FRICTION_MARGIN)
+        self.friction_margin = 1.0
 
         #Computes the pad offset and rod unit vector in the body frame.
         self.pad_offset = self.tip_location - self.com_location
@@ -305,6 +308,7 @@ class Drone_Dynamics:
 
         #Call the model to compute contact forces based on the normalized non-contact accelerations.
         contact = self.model.contact_forces(com_h, R_h, non_contact_accel_dt_normed, non_contact_alpha_dt_normed, wall_normal_vector, wall_center_point)
+        node_offsets = contact["r"]                                                          # (B, N, 3) from the COM
 
         #Optional contact cutoff: scales the whole pad's contact force by a sharp gate on the CLOSEST pad
         #node's gap to the wall (~1 in contact, 0 once that gap passes contact_cutoff_gap). It uses the closest
@@ -328,6 +332,13 @@ class Drone_Dynamics:
         #Net contact wrench about the COM, world frame
         F_contact = self.model.to_newtons(contact["F"])                                     # (B, 3)
         tau_contact = self.model.to_newtons(contact["tau"])                                 # (B, 3)
+
+        #Friction margin: every node's friction scaled by friction_margin, and the net wrench with it
+        if self.friction_margin != 1.0:
+            extra = (self.friction_margin - 1.0) * F_friction
+            F_friction = F_friction + extra
+            F_contact = F_contact + extra.sum(1)
+            tau_contact = tau_contact + torch.cross(node_offsets, extra, dim=-1).sum(1)
 
         #Compute the normal component of the net contact force about the COM.
         F_Normal_total = F_contact @ n                                                      # (B,)
