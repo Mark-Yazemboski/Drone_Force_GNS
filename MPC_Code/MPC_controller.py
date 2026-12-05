@@ -36,7 +36,7 @@ VELOCITY_WEIGHT        = 1 / 0.1**2    # 0.1 m/s
 ROD_YAW_WEIGHT         = 1 / 0.05**2    # 0.1 rad (~6 deg) sideways off the wall normal
 ROD_PITCH_WEIGHT       = 1 / 0.1**2    # 0.1 rad (~6 deg) up or down off the wall normal
 ANG_VEL_WEIGHT         = 1 / 0.5**2    # 0.5 rad/s
-NORMAL_FORCE_WEIGHT    = 1 / 0.3**2    # 0.3 N
+NORMAL_FORCE_WEIGHT    = 1 / 0.15**2   # 0.15 N (0.3 N let the force sag to ~0.45 N while stuck in the vertical slide)
 #Input cost: the rotors' thrust and roll, pitch and yaw moments away from hover, each axis with its own tolerance.
 #Each axis's tolerance is set so it matches the old per-rotor cost (1/INPUT_TOLERANCE^2 per rotor): INPUT_TOLERANCE
 #on each rotor, in the pattern that moves one axis, costs about what it did before. YAW_INPUT_FACTOR scales the yaw tolerance:
@@ -91,7 +91,7 @@ SLIDE_MIN_SPEED = 0.01          # m/s, wanted in-plane speed above this counts a
 #Which normal force sizes the push target: False = the plan's (nominal) normal force; True = the larger of that and
 #the reference's. With the plan's, a sagging normal force shrinks the push with it: stuck in the vertical slide, the
 #plan let F_n drift from 1.0 to ~0.45 N and the push target followed, so the pad stayed stuck and fell behind
-PUSH_FORCE_FROM_REFERENCE = False
+PUSH_FORCE_FROM_REFERENCE = True
 
 #Pulling the pad off: where the reference releases (no contact, moving away from the wall) but the plan still has
 #the pad touching, the force the drone applies away from the wall is pushed toward PULL_OFF_FORCE (weighted like the
@@ -109,6 +109,23 @@ CATCH_UP_TIME   = 0.5          # s, the wanted speed includes closing the in-pla
 #builder keeps the lag as a recursion with its own QP variables (motor_lag_rows), which is the same math but keeps the
 #QP sparse. Keep it equal to the simulator's motor_tau (the run file passes this value to the simulator). 0 turns the lag off.
 MOTOR_TAU = 0.025 # s
+
+
+#Thrust + body rate commands (mpc_control_batched with rotor_commands; the run file's CONTROL_INPUT = "rates"):
+#the QP's inputs are [collective thrust (N), p, q, r (rad/s, body)], and the inner loop (inner_loop.py) turns them into
+#rotor speed commands. Tolerances and limits per input, in the order [thrust, p, q, r]:
+#   COMMAND_TOLERANCE: input cost, thrust from hover and rates from 0
+#   COMMAND_CHANGE_TOLERANCE, COMMAND_CHANGE_LIMIT: per second (cost, hard limit)
+#   COMMAND_TRUST_REGION: per MPC step away from the nominal plan
+#   RATE_LIMIT: body rate commands, rad/s; the thrust's limits come from the rotors' (MOTOR_MIN, MOTOR_MAX)
+#The rotors' speed limits become constraints on the rotor commands the inner loop will give (linearized, soft with
+#SLACK_WEIGHT_ROTOR per rad/s over).
+COMMAND_TOLERANCE        = np.array([5.0, 1.0, 1.0, 1.0])
+COMMAND_CHANGE_TOLERANCE = np.array([100.0, 30.0, 30.0, 30.0])
+COMMAND_CHANGE_LIMIT     = np.array([500.0, 300.0, 300.0, 300.0])
+COMMAND_TRUST_REGION     = np.array([5.0, 2.0, 2.0, 2.0])
+RATE_LIMIT               = 6.0
+SLACK_WEIGHT_ROTOR       = 10.0
 
 
 #Per-step versions of the per-second rate settings, for an MPC step of dt seconds
@@ -187,18 +204,18 @@ def coefficient_ranges(mpc):
             f"rhs {value_range(mpc.getAttr('RHS', mpc.getConstrs()))} | bounds {value_range(bounds)}")
 
 
-def log_solution(slack_maxes, first_input, first_du):
+def log_solution(slack_maxes, first_rotor_commands, first_du, trust_region):
     #Logs the slacks in use, rotors at their limits, and a first step that hits the trust region
     over = [f"{name} {scale * value:.2f} {unit}" for name, value, limit, scale, unit in [
         ("contact", slack_maxes[0], 0.001, 1000, "mm"),
         ("approach", slack_maxes[1], 0.01, 100, "cm/s")] if value > limit]
     if over:
         log_event("slack", "; ".join(over))
-    saturated = np.flatnonzero((first_input <= MOTOR_MIN + 1.0) | (first_input >= MOTOR_MAX - 1.0))
+    saturated = np.flatnonzero((first_rotor_commands <= MOTOR_MIN + 1.0) | (first_rotor_commands >= MOTOR_MAX - 1.0))
     if len(saturated):
-        log_event("rotor_saturated", " ".join(f"rotor{j + 1}={first_input[j]:.0f}" for j in saturated))
-    if np.any(np.abs(first_du) >= INPUT_TRUST_REGION - 1e-3):
-        log_event("trust_region_hit", "du = " + " ".join(f"{v:.0f}" for v in first_du))
+        log_event("rotor_saturated", " ".join(f"rotor{j + 1}={first_rotor_commands[j]:.0f}" for j in saturated))
+    if np.any(np.abs(first_du) >= trust_region - 1e-3):
+        log_event("trust_region_hit", "du = " + " ".join(f"{v:.3g}" for v in first_du))
 
 
 #---------------------------------- Motor lag ----------------------------------------
@@ -334,11 +351,14 @@ def horizon_growth(A, label="A"):
 #tolerances (history states get a token weight); the input weight is the input change weight, so the gains stay
 #moderate. 50 small 4x4 solves, a few ms. An unstable mode the inputs can't reach stays in the closed-loop
 #growth that the numeric_trouble log line reports.
-def riccati_weights(nu, dt):
+def riccati_weights(nu, dt, input_weights=None):
+    #input_weights: per-input weights for the inputs' changes (default: the rotor commands')
     state_weights = np.concatenate([np.full(3, POSITION_WEIGHT), np.full(3, VELOCITY_WEIGHT),
                                     np.full(3, ROD_PITCH_WEIGHT), np.full(3, ANG_VEL_WEIGHT),
                                     np.full(6, 1e-6)])
-    return np.diag(state_weights), input_change_weight(dt) * np.eye(nu)
+    if input_weights is None:
+        input_weights = np.full(nu, input_change_weight(dt))
+    return np.diag(state_weights), np.diag(input_weights)
 
 
 def prestabilizing_gains(A, B, dt):
@@ -379,8 +399,8 @@ def riccati_doubling(A, B, Q, R, iterations=60, tolerance=1e-10):
     return None
 
 
-def terminal_cost_factor(A_last, B_last, dt):
-    Q, R = riccati_weights(B_last.shape[1], dt)
+def terminal_cost_factor(A_last, B_last, dt, input_weights=None):
+    Q, R = riccati_weights(B_last.shape[1], dt, input_weights)
     P = riccati_doubling(A_last, B_last, Q, R)
     if P is None:
         try:
@@ -826,7 +846,8 @@ def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_
 
     #Takes the optimized du input sequence and adds it to the nominal input to get the actual input sequence
     input_sequence = du.X + nominal_input
-    log_solution([slack_contact_distance.X.max(), slack_approach.X.max()], input_sequence[0], du.X[0])
+    log_solution([slack_contact_distance.X.max(), slack_approach.X.max()], input_sequence[0], du.X[0],
+                 np.full(INPUT_SIZE, INPUT_TRUST_REGION))
 
     return input_sequence
 
@@ -885,7 +906,15 @@ class StageRows:
 
 def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output, input_vector_current,
                         reference_trajectory, hover_thrust_values, horizon_length, d0, tau, wall_normal_vector,
-                        model_params, motor_speed_squared, return_plan=False, qp_solver="hpipm"):
+                        model_params, motor_speed_squared, return_plan=False, qp_solver="hpipm",
+                        rotor_commands=None, command_jacobians=None, hover_command=None):
+    #Two kinds of inputs:
+    #   rotor speed commands (the default): nominal_input (N, 4) are the rotor commands themselves
+    #   thrust + body rates (rotor_commands given): nominal_input (N, 4) are [thrust, p, q, r] commands, rotor_commands
+    #     (N, 4) the rotor speed commands the inner loop gives for them along the nominal rollout, command_jacobians
+    #     (from_state (N, 4, 18), from_command (N, 4, 4)) their derivatives (InnerLoop.speed_command_jacobians), and
+    #     hover_command (4,) the command at hover. Linearized, the rotor commands change by
+    #     from_state dx + from_command du, and that replaces du wherever the rotor speeds enter.
     #model_params: dict(k_f, mass, gravity, mu, contact_radius, dt, mixer, pad_offset) from the model, for the stuck push,
     #the approach speed, the motor lag (dt is the MPC step), and the input cost (mixer: rotor thrusts -> thrust and
     #moments; pad_offset: COM -> pad center, body frame)
@@ -903,6 +932,9 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     nominal_input = to_np(nominal_input)
     hover_thrust_values = to_np(hover_thrust_values)
     input_vector_current = to_np(input_vector_current)
+    rates = rotor_commands is not None
+    if rates and qp_solver != "hpipm":
+        raise ValueError("thrust + body rate commands are only set up for QP_SOLVER = 'hpipm'")
 
     #What to return when the solve doesn't work: the shifted previous plan, and its nominal outputs
     def fallback():
@@ -942,36 +974,68 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #Every place the model's input enters (B, D, and the push) acts on d_omega; the input costs and limits stay on
     #the commands. lag_scale (2 x hover speed) keeps z in rad/s.
     lag_scale = 2.0 * np.maximum(hover_thrust_values, 1.0)
-    effective_input, omega_from_u, omega_from_z, z_from_u = motor_lag_rows(nominal_input[:N], motor_speed_squared, dt, lag_scale)
+    nominal_rotor = np.asarray(rotor_commands, dtype=float)[:N] if rates else nominal_input[:N]
+    effective_input, omega_from_u, omega_from_z, z_from_u = motor_lag_rows(nominal_rotor, motor_speed_squared, dt, lag_scale)
     lag_end, _ = motor_lag_factors(dt)
+
+    #The rotor commands' change: d_rotor = rotor_from_dx dx + rotor_from_du du (just du for rotor commands: None)
+    rotor_from_dx = rotor_from_du = None
+    if rates:
+        rotor_from_dx, rotor_from_du = (np.asarray(M, dtype=float)[:N] for M in command_jacobians)
+
+    def through_rotors(steps, g):
+        #Rows on xi_k for g (m, 4) d_omega_k: the effective speeds' change, d_omega = omega_u d_rotor + omega_z z
+        g_rotor = g * omega_from_u[steps]
+        rows = np.zeros(g.shape[:-1] + (STAGE_WIDTH,))
+        rows[..., Z] = g * omega_from_z[steps]
+        if rates:
+            rows[..., DX] = np.einsum("...r,...rx->...x", g_rotor, rotor_from_dx[steps])
+            rows[..., DU] = np.einsum("...r,...ru->...u", g_rotor, rotor_from_du[steps])
+        else:
+            rows[..., DU] = g_rotor
+        return rows
 
     #Outputs at every step as rows on xi_k (the last step has no input, so no D part)
     outputs = np.zeros((N + 1, ny, STAGE_WIDTH))
-    outputs[:, :, DX] = np.array(C[:N + 1])
-    outputs[:N, :, Z] = np.array(D[:N]) * omega_from_z[:, None, :]
-    outputs[:N, :, DU] = np.array(D[:N]) * omega_from_u[:, None, :]
+    outputs[:N] = through_rotors(input_steps[:, None], np.array(D[:N]))
+    outputs[:, :, DX] += np.array(C[:N + 1])
     y_nominal = np.array(nominal_output[:N + 1])                                  # (N+1, 17)
 
     #Contact gate at every step, from the nominal pad distance (output 12), times the contact flag
     contact_gate = snap_gate(expit((d0 - y_nominal[:, 12]) / tau))    #expit = 1/(1+exp(-x)) without overflow
     contact_sigma = reference_trajectory["contact_flag"][:N + 1] * contact_gate
 
-    #Input bounds: the motor limits and the trust region
-    du_lower = np.maximum(MOTOR_MIN - nominal_input[:N], -INPUT_TRUST_REGION)      # (N, 4)
-    du_upper = np.minimum(MOTOR_MAX - nominal_input[:N], INPUT_TRUST_REGION)
+    #Input bounds: the motor limits and the trust region (thrust + rates: the thrust the rotors can make, the rate limit,
+    #and the trust region; the rotors' own limits are constraints below)
+    if rates:
+        k_f = model_params["k_f"]
+        command_min = np.array([nu * k_f * MOTOR_MIN ** 2, -RATE_LIMIT, -RATE_LIMIT, -RATE_LIMIT])
+        command_max = np.array([nu * k_f * MOTOR_MAX ** 2, RATE_LIMIT, RATE_LIMIT, RATE_LIMIT])
+        trust_region = COMMAND_TRUST_REGION
+    else:
+        command_min, command_max, trust_region = MOTOR_MIN, MOTOR_MAX, np.full(nu, INPUT_TRUST_REGION)
+    du_lower = np.maximum(command_min - nominal_input[:N], -trust_region)      # (N, 4)
+    du_upper = np.minimum(command_max - nominal_input[:N], trust_region)
 
 
     # ---------------- Input costs and constraints (k = 0..N-1) ----------------
 
-    #Input cost: thrust and moments away from hover, per axis (the tolerances are already in the rows)
-    wrench_matrices, wrench_values = input_wrench_rows(nominal_input[:N], hover_thrust_values, model_params)
-    qp.cost(np.repeat(input_steps, nu), one_hot_rows(DU, np.concatenate(wrench_matrices)),
-            np.concatenate(wrench_values), 1.0)
-
-    #Proximal cost: change from the nominal plan (du itself)
+    #Input cost: thrust and moments away from hover, per axis (the tolerances are already in the rows); thrust + rates:
+    #the commands away from hover, per input
     identity_rows = one_hot_rows(DU, np.tile(np.eye(nu), (N, 1)))
+    if rates:
+        qp.cost(np.repeat(input_steps, nu), identity_rows, (nominal_input[:N] - hover_command).ravel(),
+                np.tile(1.0 / COMMAND_TOLERANCE ** 2, N))
+    else:
+        wrench_matrices, wrench_values = input_wrench_rows(nominal_input[:N], hover_thrust_values, model_params)
+        qp.cost(np.repeat(input_steps, nu), one_hot_rows(DU, np.concatenate(wrench_matrices)),
+                np.concatenate(wrench_values), 1.0)
+
+    #Proximal cost: change from the nominal plan (du itself); for thrust + rates, scaled from the rotor commands' by
+    #each input's trust region
     if PROXIMAL_WEIGHT > 0:
-        qp.cost(np.repeat(input_steps, nu), identity_rows, np.zeros(N * nu), PROXIMAL_WEIGHT)
+        proximal = PROXIMAL_WEIGHT * (INPUT_TRUST_REGION / trust_region) ** 2
+        qp.cost(np.repeat(input_steps, nu), identity_rows, np.zeros(N * nu), np.tile(proximal, N))
 
     #Input change from one step to the next (step 0 is compared with the input applied right now), as a cost and,
     #within the motor change limit, a hard constraint
@@ -979,9 +1043,22 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     change_rows[nu:, PREVIOUS_DU] = -np.tile(np.eye(nu), (N - 1, 1))
     previous_nominal_input = np.vstack([input_vector_current, nominal_input[:N - 1]])
     nominal_change = (nominal_input[:N] - previous_nominal_input).ravel()
-    qp.cost(np.repeat(input_steps, nu), change_rows, nominal_change, input_change_weight(dt))
+    if rates:
+        change_weight, change_limit = 1.0 / (COMMAND_CHANGE_TOLERANCE * dt) ** 2, COMMAND_CHANGE_LIMIT * dt
+    else:
+        change_weight, change_limit = np.full(nu, input_change_weight(dt)), np.full(nu, motor_change_limit(dt))
+    qp.cost(np.repeat(input_steps, nu), change_rows, nominal_change, np.tile(change_weight, N))
+    change_limit = np.tile(change_limit, N)
     qp.constraint("input_change", np.repeat(input_steps, nu), change_rows,
-                  -motor_change_limit(dt) - nominal_change, motor_change_limit(dt) - nominal_change)
+                  -change_limit - nominal_change, change_limit - nominal_change)
+
+    #Thrust + rates: the rotor commands the inner loop will give stay within the rotors' limits (soft)
+    if rates:
+        rotor_rows = np.zeros((N, nu, STAGE_WIDTH))
+        rotor_rows[:, :, DX] = rotor_from_dx
+        rotor_rows[:, :, DU] = rotor_from_du
+        qp.constraint("rotor_commands", np.repeat(input_steps, nu), rotor_rows, (MOTOR_MIN - nominal_rotor).ravel(),
+                      (MOTOR_MAX - nominal_rotor).ravel(), slack_weight=SLACK_WEIGHT_ROTOR)
 
     #Normal force error whenever the pad is at the wall, over the whole trajectory (the reference
     #force is 0 outside the contact phase, so touching the wall when it shouldn't costs the same everywhere)
@@ -992,10 +1069,8 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #and pull the pad off the wall where the reference releases but the plan has it touching. Both act on the
     #attitude (dx 6:9) and the effective rotor speeds.
     def wrench_rows(steps, g_theta, g_u):
-        rows = np.zeros((len(steps), STAGE_WIDTH))
-        rows[:, 6:9] = g_theta
-        rows[:, DU] = g_u * omega_from_u[steps]
-        rows[:, Z] = g_u * omega_from_z[steps]
+        rows = through_rotors(steps, g_u)
+        rows[:, 6:9] += g_theta
         return rows
 
     push_steps, push_theta, push_u, push_constants, push_scale = stuck_push_arrays(
@@ -1039,7 +1114,12 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     #Terminal cost on the error at step N (see TERMINAL_WEIGHT)
     if TERMINAL_WEIGHT > 0:
-        L = terminal_cost_factor(A[N - 1], B[N - 1], dt)
+        #With thrust + rates, the inner loop's feedback is part of the last step's dynamics (the motor lag left out,
+        #as it is for rotor commands: in steady state the rotors run at their commands)
+        A_last, B_last = A[N - 1], B[N - 1]
+        if rates:
+            A_last, B_last = A_last + B_last @ rotor_from_dx[N - 1], B_last @ rotor_from_du[N - 1]
+        L = terminal_cost_factor(A_last, B_last, dt, change_weight)
         if L is not None:
             S, c = terminal_error(nominal_state, reference_trajectory, contact_sigma[N], n, model_params["pad_offset"], N)
             qp.cost(np.full(len(L), N), one_hot_rows(DX, L @ S), L @ c, 1.0)
@@ -1076,7 +1156,8 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     dynamics = (A[:N], B[:N], omega_from_u, omega_from_z, z_from_u, lag_end)
     last_timing["qp_rows"] = timer() - build_start
     if qp_solver == "hpipm":
-        xi = solve_hpipm(qp, N, dynamics, du_lower, du_upper)
+        input_scale = COMMAND_TOLERANCE if rates else np.full(nu, HPIPM_INPUT_SCALE)
+        xi = solve_hpipm(qp, N, dynamics + (rotor_from_dx, rotor_from_du), du_lower, du_upper, input_scale)
     else:
         xi = solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt)
     if "qp_solve" in last_timing:
@@ -1093,7 +1174,8 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #Optimized input sequence = nominal + deviation
     du = xi[:N, DU]
     input_sequence = du + nominal_input[:N]
-    log_solution(slack_maxes, input_sequence[0], du[0])
+    first_rotor_commands = nominal_rotor[0] + (rotor_from_du[0] @ du[0] if rates else du[0])
+    log_solution(slack_maxes, first_rotor_commands, du[0], trust_region)
     #The outputs the QP planned on with those inputs
     planned_outputs = y_nominal + np.einsum("kyc,kc->ky", outputs, xi)
     last_timing["qp_total"] = timer() - call_start
@@ -1267,7 +1349,6 @@ def solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt):
 #stiffest state costs, and the solver can't reach its tolerances across that range.
 HPIPM_INPUT_SCALE = INPUT_TOLERANCE
 HPIPM_STATE_SIZE = 26
-HPIPM_COLUMN_SCALE = np.concatenate([np.ones(18), np.full(12, HPIPM_INPUT_SCALE)])    # on xi_k's entries
 
 #HPIPM's problem, solution and solver objects, kept between MPC steps. They only depend on the problem's size (the
 #horizon, and how many constraints and slacks each step has, which doesn't change from one MPC step to the next), so
@@ -1499,22 +1580,25 @@ def by_step(steps, N):
 
 
 #Returns each step's xi_k, or None if the solve failed
-def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
+def solve_hpipm(qp, N, dynamics, du_lower, du_upper, input_scale):
+    #dynamics: (A, B, omega_from_u, omega_from_z, z_from_u, lag_end, rotor_from_dx, rotor_from_du), see
+    #mpc_control_batched (the last two None for rotor commands); input_scale (4,): what the inputs (and the previous inputs) are divided by inside HPIPM
     setup_start = timer()
-    A, B, omega_from_u, omega_from_z, z_from_u, lag_end = dynamics
+    A, B, omega_from_u, omega_from_z, z_from_u, lag_end, rotor_from_dx, rotor_from_du = dynamics
     nu, ns = INPUT_SIZE, HPIPM_STATE_SIZE
-    state_scale = HPIPM_COLUMN_SCALE[:ns]
+    column_scale = np.concatenate([np.ones(18), np.full(nu, HPIPM_INPUT_SCALE), input_scale, input_scale])
+    state_scale = column_scale[:ns]
 
     #All cost rows and all constraint rows, in HPIPM's scaled coordinates, grouped by step
     cost_steps = np.concatenate([group[0] for group in qp.costs])
-    cost_rows = np.vstack([group[1] for group in qp.costs]) * HPIPM_COLUMN_SCALE
+    cost_rows = np.vstack([group[1] for group in qp.costs]) * column_scale
     cost_constants = np.concatenate([group[2] for group in qp.costs])
     weighted_rows = cost_rows * np.concatenate([group[3] for group in qp.costs])[:, None]
     cost_by_step = by_step(cost_steps, N)
 
     groups = list(qp.constraints.values())
     constraint_steps = np.concatenate([group[0] for group in groups])
-    constraint_rows = np.vstack([group[1] for group in groups]) * HPIPM_COLUMN_SCALE
+    constraint_rows = np.vstack([group[1] for group in groups]) * column_scale
     lower = np.concatenate([group[2] for group in groups])
     upper = np.concatenate([group[3] for group in groups])
     active = np.concatenate([group[4] for group in groups])
@@ -1524,17 +1608,26 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
 
     calls, solver, problem, solution = hpipm_setup(N, [len(rows) for rows in constraint_by_step], soft_rows)
 
-    #Dynamics: dx_{k+1} = A dx + B (omega_u du + omega_z z),  z_{k+1} = end z + z_from_u du,  previous input = du
+    #Dynamics, with the rotor commands' change d_rotor = rotor_from_dx dx + rotor_from_du du (du itself for rotor
+    #commands): dx_{k+1} = A dx + B (omega_u d_rotor + omega_z z),  z_{k+1} = end z + z_from_u d_rotor,
+    #previous input = du
+    B_rotor = np.array(B) * omega_from_u[:, None, :]
     state_matrix = np.zeros((N, ns, ns))
     state_matrix[:, DX, DX] = A
     state_matrix[:, DX, Z] = np.array(B) * omega_from_z[:, None, :]
     state_matrix[:, Z, Z] = lag_end * np.eye(nu)
     input_matrix = np.zeros((N, ns, nu))
-    input_matrix[:, DX] = np.array(B) * omega_from_u[:, None, :]
-    input_matrix[:, Z] = z_from_u[:, :, None] * np.eye(nu)
     input_matrix[:, PREVIOUS_DU] = np.eye(nu)
+    if rotor_from_dx is None:
+        input_matrix[:, DX] = B_rotor
+        input_matrix[:, Z] = z_from_u[:, :, None] * np.eye(nu)
+    else:
+        state_matrix[:, DX, DX] += B_rotor @ rotor_from_dx
+        state_matrix[:, Z, DX] = z_from_u[:, :, None] * rotor_from_dx
+        input_matrix[:, DX] = B_rotor @ rotor_from_du
+        input_matrix[:, Z] = z_from_u[:, :, None] * rotor_from_du
     state_matrix *= state_scale / state_scale[:, None]
-    input_matrix *= HPIPM_INPUT_SCALE / state_scale[:, None]
+    input_matrix *= input_scale / state_scale[:, None]
     #Costs: sum w (row xi + c)^2 = xi^T (2 R^T W R) xi / 2 + (2 R^T W c)^T xi + const, per step
     hessian = np.empty((N + 1, STAGE_WIDTH, STAGE_WIDTH))
     gradient = np.empty((N + 1, STAGE_WIDTH))
@@ -1550,7 +1643,7 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
     soft = slack_weight[rows] > 0
 
     calls.set_all(
-        A=state_matrix, B=input_matrix, lbu=du_lower / HPIPM_INPUT_SCALE, ubu=du_upper / HPIPM_INPUT_SCALE,
+        A=state_matrix, B=input_matrix, lbu=du_lower / input_scale, ubu=du_upper / input_scale,
         Q=hessian[:, :ns, :ns], S=hessian[:, DU, :ns], R=hessian[:, DU, DU], q=gradient[:, :ns], r=gradient[:, DU],
         C=constraint_rows[rows, :ns], D=constraint_rows[rows][:, DU],
         lg=np.where(lower_on, lower[rows], 0.0), ug=np.where(upper_on, upper[rows], 0.0),
@@ -1575,5 +1668,5 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper):
         if k > 0:
             xi[k, :ns] = calls.get("x", k, ns) * state_scale
         if k < N:
-            xi[k, DU] = calls.get("u", k, nu) * HPIPM_INPUT_SCALE
+            xi[k, DU] = calls.get("u", k, nu) * input_scale
     return xi

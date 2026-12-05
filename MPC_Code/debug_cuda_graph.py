@@ -15,7 +15,7 @@ import torch
 
 TESTS = ["rollout_step", "perturb", "propagate", "outputs", "state_error", "backward", "vjp", "jacrev_small",
          "jacobians", "jacobians_thread_local", "jacobians_final", "jacobians_analytic", "model_graph_jacobians",
-         "model_graph_rollout", "model_graph_rollout_compiled"]
+         "model_graph_rollout", "model_graph_rollout_compiled", "model_graph_rates", "model_graph_rates_compiled"]
 
 
 def setup(model_path, N=25):
@@ -72,7 +72,21 @@ def run_test(name, model_path):
     model, states, inputs = setup(model_path)
     if name.startswith("model_graph"):
         #Exactly what the MPC does: the model's own graph recording, checked against the normal version
-        if name.endswith("jacobians"):
+        if "rates" in name:
+            #Thrust + body rate commands: the rollout through the inner loop and the motor lag, the Jacobians and the
+            #inner loop's Jacobians as one graph (as CONTROL_INPUT = "rates" runs it)
+            from inner_loop import InnerLoop, InnerLoopConfig
+            model.inner_loop = InnerLoop(model.cfg, InnerLoopConfig(max_thrust=model.cfg.k_f * 1000.0 ** 2),
+                                         device=states.device)
+            end = np.exp(-model.dt / 0.025)
+            model.motor_lag = (end, 0.025 / model.dt * (1.0 - end))
+            model.analytic_jacobians = True
+            model.enable_cuda_graphs(jacobians=True, rollout=True, compile_rollout=name.endswith("compiled"))
+            hover = model.calculate_hover_inputs().to(states.device)
+            commands = torch.zeros(len(inputs), 4, device=states.device)
+            commands[:, 0] = model.cfg.k_f * (hover ** 2).sum() * 1.01
+            call = lambda: model.rollout_and_linearize_rates(states[0], commands, hover ** 2, 1)
+        elif name.endswith("jacobians"):
             #With the analytic derivatives, as the MPC runs it (checked against autograd, then recorded)
             model.analytic_jacobians = True
             model.enable_cuda_graphs(jacobians=True, rollout=False)

@@ -112,6 +112,12 @@ class Drone_Dynamics:
         self._graph_names = set()
         self._graphs = {}
         self._packed_shapes = {}
+
+        #Thrust + body rate commands (set by the run file): the inner loop the commands go through (inner_loop.py)
+        #and the motor lag's (end, average) factors over one MPC step (MPC_controller.motor_lag_factors)
+        self.inner_loop = None
+        self.motor_lag = None
+        self._gpu_rates_step = None
         self._gpu_step = None
 
         #Analytic derivatives for everything outside the networks (enable with analytic_jacobians = True;
@@ -171,9 +177,10 @@ class Drone_Dynamics:
         self._graph_names = {name for name, on in [("jacobians", jacobians), ("rollout", rollout)] if on}
         if rollout and compile_rollout:
             self._gpu_step = torch.compile(self.rollout_step, dynamic=False)
-            self._graph_names.add("rollout_compiled")
+            self._gpu_rates_step = torch.compile(self.rates_rollout_step, dynamic=False)
+            self._graph_names.update({"rollout_compiled", "rollout_linearize_rates_compiled"})
         if rollout and jacobians:
-            self._graph_names.add("rollout_linearize")
+            self._graph_names.update({"rollout_linearize", "rollout_linearize_rates"})
 
     def rollout_graph_on(self):
         #Whether the rollout is running as a CUDA graph (compiled or not)
@@ -619,6 +626,80 @@ class Drone_Dynamics:
         self._packed_shapes[len(input_sequence)] = [tuple(part.shape) for part in parts]
         return (torch.cat([part.reshape(-1) for part in parts]),)
 
+    def rates_rollout_step(self, state, command, speed_squared, MPC_dt_multiple):
+        #One rollout step with thrust + body rate commands: the inner loop turns the command and the state's rates into
+        #rotor speed commands, the motors lag behind them, and the model steps with the lagged (effective) speeds.
+        #(B, 19), (B, 4), (B, 4) squared rotor speeds now -> next state, outputs, effective speeds, rotor speed
+        #commands, squared speeds at the end of the step
+        rotor_commands = self.inner_loop.speed_commands(state, command)
+        end, average = self.motor_lag
+        effective = torch.sqrt((1.0 - average) * rotor_commands ** 2 + average * speed_squared)
+        next_speed_squared = (1.0 - end) * rotor_commands ** 2 + end * speed_squared
+        next_state, output = self.rollout_step(state, effective, MPC_dt_multiple)
+        return next_state, output, effective, rotor_commands, next_speed_squared
+
+    def rollout_rates(self, state_vector, commands, speed_squared, MPC_dt_multiple, step=None):
+        #The nominal rollout with thrust + body rate commands (N, 4), from the motors' squared speeds now (4,).
+        #Returns the states (N+1, 19), outputs (N, 17), effective rotor speeds (N, 4) and rotor speed commands (N, 4)
+        step = step or self.rates_rollout_step
+        with torch.no_grad():
+            states, outputs, effective, rotor_commands = [state_vector], [], [], []
+            speed_squared = speed_squared.unsqueeze(0)
+            for command in commands:
+                next_state, output, speeds, rotor, speed_squared = step(states[-1].unsqueeze(0), command.unsqueeze(0),
+                                                                        speed_squared, MPC_dt_multiple)
+                states.append(next_state[0])
+                outputs.append(output[0])
+                effective.append(speeds[0])
+                rotor_commands.append(rotor[0])
+        return torch.stack(states), torch.stack(outputs), torch.stack(effective), torch.stack(rotor_commands)
+
+    def rollout_linearize_rates_packed(self, state_vector, commands, speed_squared, MPC_dt_multiple, compiled):
+        #rollout_rates, the Jacobians at its states and effective speeds (with the final outputs), and the inner loop's
+        #Jacobians at its states and commands, packed into one flat tensor (shapes in self._packed_shapes)
+        step = self._gpu_rates_step if compiled else None
+        states, outputs, effective, rotor_commands = self.rollout_rates(state_vector, commands, speed_squared,
+                                                                        MPC_dt_multiple, step=step)
+        A, B, C, D, _, jacobian_outputs = self.jacobian_function(MPC_dt_multiple)(states, effective, MPC_dt_multiple, True)
+        from_state, from_command = self.inner_loop.speed_command_jacobians(states[:-1], commands)
+        parts = (states, torch.cat([outputs, jacobian_outputs[-1:]]), A, B, C, D, effective, rotor_commands,
+                 from_state, from_command)
+        self._packed_shapes[("rates", len(commands))] = [tuple(part.shape) for part in parts]
+        return (torch.cat([part.reshape(-1) for part in parts]),)
+
+    def rollout_and_linearize_rates(self, state_vector, commands, speed_squared, MPC_dt_multiple):
+        #Everything the MPC needs for one update with thrust + body rate commands, as numpy arrays: nominal states
+        #(N+1, 19), outputs (N+1, 17), A, B, C, D (linearized at the effective rotor speeds), effective speeds (N, 4),
+        #rotor speed commands (N, 4), and the rotor commands' derivatives with respect to the error state (N, 4, 18)
+        #and the command (N, 4). On the GPU as one CUDA graph (compiled step first, then the plain one), each checked
+        #on its first call; otherwise run normally.
+        arguments = (state_vector, commands, speed_squared)
+        if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:
+            states, _, effective, _ = self.rollout_rates(*arguments, MPC_dt_multiple)
+            self.check_analytic((states, effective, MPC_dt_multiple, True))
+        packed = None
+        for name, compiled in [("rollout_linearize_rates_compiled", True), ("rollout_linearize_rates", False)]:
+            if compiled and self._gpu_rates_step is None:
+                continue
+            if {"rollout_linearize_rates", name} <= self._graph_names:
+                packed = self.run_graphed(name, self.rollout_linearize_rates_packed, arguments,
+                                          (MPC_dt_multiple, compiled))
+                if packed is not None:
+                    break
+        if packed is None:
+            packed = self.rollout_linearize_rates_packed(*arguments, MPC_dt_multiple, False)
+        flat = packed[0].cpu().numpy()
+        shapes = self._packed_shapes[("rates", len(commands))]
+        sizes = [int(np.prod(shape)) for shape in shapes]
+        return [part.reshape(shape) for part, shape in zip(np.split(flat, np.cumsum(sizes)[:-1]), shapes)]
+
+    def check_analytic(self, arguments):
+        #Once: the analytic Jacobians against the full autograd version; turned off if they differ
+        self._analytic_checked = True
+        if not matches_reference("analytic Jacobians", self.horizon_jacobians_analytic(*arguments),
+                                 self.horizon_jacobians(*arguments)):
+            self.analytic_jacobians = False
+
     def jacobian_function(self, MPC_dt_multiple):
         #The analytic version only covers one model step per MPC step
         if self.analytic_jacobians and MPC_dt_multiple == 1:
@@ -632,10 +713,7 @@ class Drone_Dynamics:
         #The analytic version only covers one model step per MPC step. Its first call is checked against the full
         #autograd version, and it's turned off if they differ.
         if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:
-            self._analytic_checked = True
-            if not matches_reference("analytic Jacobians", self.horizon_jacobians_analytic(*arguments),
-                                     self.horizon_jacobians(*arguments)):
-                self.analytic_jacobians = False
+            self.check_analytic(arguments)
         jacobians = self.jacobian_function(MPC_dt_multiple)
         graphed = self.run_graphed("jacobians", jacobians, (nominal_states, input_sequence),
                                    (MPC_dt_multiple, with_final_outputs))

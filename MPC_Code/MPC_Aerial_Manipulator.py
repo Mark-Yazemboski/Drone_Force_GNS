@@ -13,7 +13,8 @@ from MPC_controller import mpc_control, mpc_control_batched, STATE_SIZE, INPUT_S
     POSITION_WEIGHT, VELOCITY_WEIGHT, ANG_VEL_WEIGHT, \
     INPUT_RATE_TOLERANCE, SLACK_WEIGHT_CONTACT_DISTANCE, SLACK_WEIGHT_APPROACH
 import warnings
-from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_effective_speeds
+from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_effective_speeds, motor_lag_factors
+from inner_loop import InnerLoop, InnerLoopConfig
 import MPC_controller
 from utilities import quat_to_rot_matrix_np
 
@@ -81,15 +82,27 @@ MPC_controller.HPIPM_MODE = HPIPM_MODE
 MPC_controller.HPIPM_PARTIAL_CONDENSING = HPIPM_PARTIAL_CONDENSING
 MPC_controller.HPIPM_WARM_START = HPIPM_WARM_START
 
+#What the MPC commands:
+#   "rotor_speeds": the four rotor speeds directly
+#   "rates": collective thrust + body rates [T, p, q, r], which a PX4-style inner loop (inner_loop.py) turns into rotor
+#            thrusts every INNER_LOOP_DT in the sim. The MPC predicts through the same loop (once per MPC step).
+#RATE_GAIN: the rate loop's gain per body axis (1/s); 20 gave ~60-85 ms to 63% with 5-8% overshoot in MuJoCo with the
+#25 ms motor lag. The thrust + rate input settings (tolerances, limits, trust region) are in MPC_controller.py.
+CONTROL_INPUT = "rotor_speeds"
+RATE_GAIN = (20.0, 20.0, 20.0)
+INNER_LOOP_DT = 0.002
+
 #Contact tuning (overrides MPC_controller's defaults, so different values can run side by side; see MPC_controller.py)
-#   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force (default 1 / 0.3^2)
-#   PUSH_WEIGHT, PUSH_MARGIN: how hard the stuck push asks for PUSH_MARGIN * mu * F_n along the slide (1 / 0.1^2, 2.0)
-#   PUSH_FORCE_FROM_REFERENCE: size the push from max(planned, reference) F_n instead of the planned F_n (False)
-#   CATCH_UP_TIME: the push's wanted speed closes the in-plane position error over this time, s (0.5)
-NORMAL_FORCE_WEIGHT = 1 / 0.3**2
+#   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force
+#   PUSH_WEIGHT, PUSH_MARGIN: how hard the stuck push asks for PUSH_MARGIN * mu * F_n along the slide
+#   PUSH_FORCE_FROM_REFERENCE: size the push from max(planned, reference) F_n instead of the planned F_n
+#   CATCH_UP_TIME: the push's wanted speed closes the in-plane position error over this time, s
+#Dec 2026 vertical-slide test (seeds 1234, 42): the 0.15 N force tolerance plus the reference-sized push stopped the
+#pad lifting off mid-slide (force RMS 0.41 -> 0.16 N, pad RMS 21.5 -> 12.6 mm on seed 1234)
+NORMAL_FORCE_WEIGHT = 1 / 0.15**2
 PUSH_WEIGHT = 1 / 0.1**2
 PUSH_MARGIN = 2.0
-PUSH_FORCE_FROM_REFERENCE = False
+PUSH_FORCE_FROM_REFERENCE = True
 CATCH_UP_TIME = 0.5
 MPC_controller.NORMAL_FORCE_WEIGHT = NORMAL_FORCE_WEIGHT
 MPC_controller.PUSH_WEIGHT = PUSH_WEIGHT
@@ -125,6 +138,8 @@ def save_run_data(steps_done):
              reference_time=trajectory_generator.reference_time,
              mujoco_friction=mujoco_friction_history[:steps_done + 1],
              predicted_friction=predicted_friction_history[:steps_done + 1],
+             rotor_speeds=rotor_speed_history[:steps_done + 1],
+             control_input=CONTROL_INPUT,
              planned_outputs=planned_output_history[:steps_done + 1],
              mpc_dt=MPC_dt,
              mpc_gate_d0=MPC_GATE_D0,
@@ -232,6 +247,18 @@ state_vector_current = sim.reset(trajectory_generator.initial_state, hover_input
 MPC_dt_multiple = 1
 MPC_dt = GNN_trained_dt*MPC_dt_multiple
 
+#Thrust + body rate commands: the inner loop the sim runs and the one the MPC predicts through (same math and gains),
+#the motor lag over one MPC step for the prediction, and the command at hover
+rates_input = CONTROL_INPUT == "rates"
+if rates_input:
+    inner_loop_config = InnerLoopConfig(rate_gain=RATE_GAIN, loop_dt=INNER_LOOP_DT,
+                                        min_thrust=model.cfg.k_f * MPC_controller.MOTOR_MIN ** 2,
+                                        max_thrust=model.cfg.k_f * MPC_controller.MOTOR_MAX ** 2)
+    sim_inner_loop = InnerLoop(model.cfg, inner_loop_config)
+    model.inner_loop = InnerLoop(model.cfg, inner_loop_config, device=model.device)
+    model.motor_lag = motor_lag_factors(MPC_dt)
+    hover_command = np.array([model.cfg.k_f * np.sum(hover_input ** 2), 0.0, 0.0, 0.0])
+
 #The simulation steps once per MPC step. The sim records the pose for its finite-difference velocities once per
 #model step (model.dt), so a sim step shorter than the MPC step would hand the MPC a state up to one sim step old.
 simulation_dt = MPC_dt
@@ -244,6 +271,11 @@ settings = dict(
     name=Run_Name, seed=seed,
     model_path=str(Trained_model_path), contact_cutoff_gap=CONTACT_CUTOFF_GAP,
     simulation_dt=simulation_dt, MPC_dt_multiple=MPC_dt_multiple, horizon_length=Horizon_length,
+    control_input=CONTROL_INPUT, rate_gain=list(RATE_GAIN), inner_loop_dt=INNER_LOOP_DT,
+    command_tolerance=MPC_controller.COMMAND_TOLERANCE.tolist(),
+    command_change_tolerance=MPC_controller.COMMAND_CHANGE_TOLERANCE.tolist(),
+    command_change_limit=MPC_controller.COMMAND_CHANGE_LIMIT.tolist(),
+    command_trust_region=MPC_controller.COMMAND_TRUST_REGION.tolist(), rate_limit=MPC_controller.RATE_LIMIT,
     weights=dict(position=POSITION_WEIGHT, velocity=VELOCITY_WEIGHT, rod_yaw=MPC_controller.ROD_YAW_WEIGHT,
                  rod_pitch=MPC_controller.ROD_PITCH_WEIGHT,
                  angular_velocity=ANG_VEL_WEIGHT, normal_force=NORMAL_FORCE_WEIGHT,
@@ -287,7 +319,7 @@ state_vector[0] = state_vector_current
 #Initializes the input vector for the simulation with the hover input as the current input
 input_vector = np.full((len(t)+1, INPUT_SIZE), np.nan)
 
-input_vector[0] = hover_input
+input_vector[0] = hover_command if rates_input else hover_input
 input_vector_current = input_vector[0]
 
 
@@ -301,6 +333,8 @@ normal_force_history = np.zeros(len(t) + 1)
 predicted_force_history = np.full(len(t) + 1, np.nan)
 model_pad_distance_history = np.full(len(t) + 1, np.nan)
 mujoco_friction_history = np.full((len(t) + 1, 3), np.nan)
+rotor_speed_history = np.full((len(t) + 1, 4), np.nan)     #the sim's rotor speeds (thrust / k_f, after the motor lag)
+rotor_speed_history[0] = hover_input
 predicted_friction_history = np.full((len(t) + 1, 3), np.nan)
 
 #What the QP planned at each MPC step: the predicted outputs over the whole horizon (for the plan plots)
@@ -344,8 +378,12 @@ for time_step in t:
     print("Time step:", time_step_index)
     step_start = timer(device)
 
-    #The rotor speed the model sees over this step (the command after the motor lag), and the motors at the end of it
-    effective_input_current, next_motor_speed_squared = motor_step(motor_speed_squared, input_vector_current, simulation_dt)
+    #The rotor speed the model sees over this step (the command after the motor lag), and the motors at the end of it.
+    #With thrust + rate commands the inner loop sets the rotors inside the sim, so this uses the rotors' speeds now.
+    if rates_input:
+        effective_input_current = np.sqrt(motor_speed_squared)
+    else:
+        effective_input_current, next_motor_speed_squared = motor_step(motor_speed_squared, input_vector_current, simulation_dt)
 
     #What the model predicts the contact force will be over this step (for the plots)
     predicted_normal, predicted_friction = model_cpu.predict_contact_force(
@@ -361,10 +399,16 @@ for time_step in t:
 
     #propigates the system dynamics through the mojoco simulation using the current input
     section_start = timer(device)
-    state_vector[time_step_index+1] = sim.step(input_vector_current, simulation_dt)
+    state_vector[time_step_index+1] = sim.step(input_vector_current, simulation_dt,
+                                               inner_loop=sim_inner_loop if rates_input else None)
     normal_force_history[time_step_index + 1] = sim.get_normal_force()
     state_vector_current = state_vector[time_step_index+1]
-    motor_speed_squared = next_motor_speed_squared
+    #The motors' squared speeds: with thrust + rate commands, read from the sim's actuators (thrust after the lag)
+    if rates_input:
+        motor_speed_squared = np.maximum(sim.data.act, 0.0) / model.cfg.k_f
+    else:
+        motor_speed_squared = next_motor_speed_squared
+    rotor_speed_history[time_step_index + 1] = np.sqrt(motor_speed_squared)
     mujoco_friction_history[time_step_index + 1] = sim.get_friction_force()
     timing_history["mujoco_step"][time_step_index] = timer(device) - section_start
     print(f"  force prediction: {predict_time:.3f} s | MuJoCo step: {timing_history['mujoco_step'][time_step_index]:.3f} s")
@@ -391,46 +435,65 @@ for time_step in t:
         #Rolls out the previous input sequence moved by one timestep, with the last input repeated at the end
         rollout_input_sequence = np.array(list(input_sequence[1:]) + [input_sequence[-1]])
 
-        #The rotor speeds the model sees for those commands, after the motor lag
-        effective_input_sequence = motor_effective_speeds(rollout_input_sequence, motor_speed_squared, MPC_dt)
+        #The rotor speeds the model sees for those commands, after the motor lag (rotor commands only: with thrust +
+        #rate commands, the rollout runs the inner loop and the lag itself)
+        if not rates_input:
+            effective_input_sequence = motor_effective_speeds(rollout_input_sequence, motor_speed_squared, MPC_dt)
 
         #Nominal trajectory and outputs over the horizon from the shifted plan (sequential, batch of 1, no gradients;
         #on the CPU, or on the GPU as a CUDA graph)
         section_start = timer(device)
         timing_history["reference"][time_step_index] = section_start - mpc_start
         torch_state = torch.as_tensor(state_vector_current, dtype=torch.float32, device=rollout_model.device)
-        torch_inputs = torch.as_tensor(effective_input_sequence, dtype=torch.float32, device=rollout_model.device)
+        if not rates_input:
+            torch_inputs = torch.as_tensor(effective_input_sequence, dtype=torch.float32, device=rollout_model.device)
 
         #On the GPU with both graphs on: the rollout and the linearization as one CUDA graph, copied to numpy in one
         #transfer (from the second MPC update on; its time is all under "rollout", and "linearize" is 0)
-        merged = model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple) if rollout_model is model else None
-        if merged is not None:
-            nominal_states, nominal_outputs, A_all, B_all, C_all, D_all = merged
+        if rates_input:
+            #Thrust + rate commands: the rollout through the inner loop and the motor lag, the Jacobians, and the inner
+            #loop's own Jacobians, as one CUDA graph on the GPU (all under "rollout"). The first update records it, and
+            #its extra replays bring the GPU up to speed.
+            rate_arguments = (torch.as_tensor(state_vector_current, dtype=torch.float32, device=model.device),
+                              torch.as_tensor(rollout_input_sequence, dtype=torch.float32, device=model.device),
+                              torch.as_tensor(motor_speed_squared, dtype=torch.float32, device=model.device),
+                              MPC_dt_multiple)
+            (nominal_states, nominal_outputs, A_all, B_all, C_all, D_all, effective_input_sequence, rotor_commands,
+             rotor_from_dx, rotor_from_du) = model.rollout_and_linearize_rates(*rate_arguments)
+            if time_step_index == 0:
+                for _ in range(GRAPH_WARMUP_REPLAYS):
+                    model.rollout_and_linearize_rates(*rate_arguments)
             rollout_time, linearize_time = timer(device) - section_start, 0.0
             section_start = timer(device)
         else:
-            nominal_states, nominal_outputs = rollout_model.rollout(torch_state, torch_inputs, MPC_dt_multiple,
-                                                                    with_outputs=True)    # (N+1, 19), (N, 17)
-            if rollout_model is model and not model.rollout_graph_on():
-                #The GPU rollout is only fast as a graph; if its graph failed, go back to the compiled CPU rollout
-                print("rollout CUDA graph is off - running the rollout on the CPU from here on")
-                rollout_model = model_cpu
-            rollout_time = timer(device) - section_start
+            merged = model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple) if rollout_model is model else None
+            if merged is not None:
+                nominal_states, nominal_outputs, A_all, B_all, C_all, D_all = merged
+                rollout_time, linearize_time = timer(device) - section_start, 0.0
+                section_start = timer(device)
+            else:
+                nominal_states, nominal_outputs = rollout_model.rollout(torch_state, torch_inputs, MPC_dt_multiple,
+                                                                        with_outputs=True)    # (N+1, 19), (N, 17)
+                if rollout_model is model and not model.rollout_graph_on():
+                    #The GPU rollout is only fast as a graph; if its graph failed, go back to the compiled CPU rollout
+                    print("rollout CUDA graph is off - running the rollout on the CPU from here on")
+                    rollout_model = model_cpu
+                rollout_time = timer(device) - section_start
 
-            #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian), plus the output rows of
-            #the horizon's final state in the same batch (C has N+1 entries, final_outputs[-1] is the final state's)
-            section_start = timer(device)
-            A_all, B_all, C_all, D_all, _, final_outputs = model.linearize_horizon(
-                nominal_states.to(device), torch_inputs.to(device), MPC_dt_multiple, with_final_outputs=True)
-            linearize_time = timer(device) - section_start
-            section_start = timer(device)
-            nominal_outputs = torch.cat([nominal_outputs.to(device), final_outputs[-1:]])
-            if rollout_model is model:
-                #Records (and checks) the merged graph now, during the first update, which is left out of the timing
-                #anyway; returns None again if it can't be used. The extra replays bring the GPU up to speed: after
-                #the CPU-only startup its first replays ran ~60% slower (22 ms instead of 13-14 ms for ~7 updates)
-                for _ in range(GRAPH_WARMUP_REPLAYS + 1):
-                    model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple)
+                #Linearizes every step of the horizon at once (on the GPU: one batched Jacobian), plus the output rows of
+                #the horizon's final state in the same batch (C has N+1 entries, final_outputs[-1] is the final state's)
+                section_start = timer(device)
+                A_all, B_all, C_all, D_all, _, final_outputs = model.linearize_horizon(
+                    nominal_states.to(device), torch_inputs.to(device), MPC_dt_multiple, with_final_outputs=True)
+                linearize_time = timer(device) - section_start
+                section_start = timer(device)
+                nominal_outputs = torch.cat([nominal_outputs.to(device), final_outputs[-1:]])
+                if rollout_model is model:
+                    #Records (and checks) the merged graph now, during the first update, which is left out of the timing
+                    #anyway; returns None again if it can't be used. The extra replays bring the GPU up to speed: after
+                    #the CPU-only startup its first replays ran ~60% slower (22 ms instead of 13-14 ms for ~7 updates)
+                    for _ in range(GRAPH_WARMUP_REPLAYS + 1):
+                        model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple)
 
         #Lists of numpy arrays, one entry per horizon step, the way mpc_control expects them
         A_list = list(to_np(A_all))
@@ -466,7 +529,9 @@ for time_step in t:
         #Outputs the computed input sequence for the current MPC step
         print("Computing MPC control input sequence...")
         #mpc_control builds the same QP one step at a time (easier to read); the batched version is much faster
-        input_sequence, planned_outputs = mpc_control_batched(A_list,B_list,C_list,D_list,nom_states,rollout_input_sequence,nom_outputs,input_vector_current, reference_window,hover_input,Horizon_length,MPC_GATE_D0,MPC_GATE_TAU, wall_normal_vector, model_params, motor_speed_squared, return_plan=True, qp_solver=QP_SOLVER)
+        rate_arguments = dict(rotor_commands=rotor_commands, command_jacobians=(rotor_from_dx, rotor_from_du),
+                              hover_command=hover_command) if rates_input else {}
+        input_sequence, planned_outputs = mpc_control_batched(A_list,B_list,C_list,D_list,nom_states,rollout_input_sequence,nom_outputs,input_vector_current, reference_window,hover_input,Horizon_length,MPC_GATE_D0,MPC_GATE_TAU, wall_normal_vector, model_params, motor_speed_squared, return_plan=True, qp_solver=QP_SOLVER, **rate_arguments)
         planned_output_history[time_step_index + 1] = planned_outputs
         for name, value in MPC_controller.last_timing.items():
             timing_history[name][time_step_index] = value
@@ -500,7 +565,8 @@ plot_tracking(times, state_vector[:steps_done + 1], trajectory_generator.sample(
               predicted_force_history=predicted_force_history[:steps_done + 1],
               model_pad_distance_history=model_pad_distance_history[:steps_done + 1],
               contact_d0=float(MPC_GATE_D0),
-              input_history=input_vector[:steps_done + 1], hover_input=hover_input,
+              input_history=rotor_speed_history[:steps_done + 1] if rates_input else input_vector[:steps_done + 1],
+              hover_input=hover_input,
               planned_outputs=planned_output_history[:steps_done + 1], mpc_dt=MPC_dt,
               save_path=RUN_FOLDER / "tracking.png")
 

@@ -258,17 +258,26 @@ class MujocoDroneSim:
         return self.get_state()
 
 
-    def step(self, rotor_speeds, duration):
-        #Holds the commanded rotor speeds for `duration` seconds of sim time and returns the new state.
-        #duration should be a multiple of 0.01 s (for example, one MPC step).
-
-        #Rotor speed command -> thrust command, inside the actuator range
-        thrust_command = self.cfg.k_f * np.asarray(rotor_speeds, dtype=float) ** 2
-        self.data.ctrl[:] = np.clip(thrust_command, 0.0, 100.0)
+    def step(self, command, duration, inner_loop=None):
+        #Holds the command for `duration` seconds of sim time and returns the new state.
+        #duration should be a multiple of the model's step (for example, one MPC step).
+        #inner_loop=None: command is the rotor speeds (rad/s), held for the whole step.
+        #Otherwise command is the inner loop's (thrust and body rates, see inner_loop.py), and every inner_loop.config.loop_dt
+        #the loop turns it and the measured body rates into rotor thrust commands, like a flight controller would.
+        if inner_loop is None:
+            #Rotor speed command -> thrust command, inside the actuator range
+            thrust_command = self.cfg.k_f * np.asarray(command, dtype=float) ** 2
+            self.data.ctrl[:] = np.clip(thrust_command, 0.0, 100.0)
+        else:
+            loop_substeps = max(round(inner_loop.config.loop_dt / self.physics_dt), 1)
 
         num_substeps = round(duration / self.physics_dt)
         contact_force_sum = np.zeros(3)
-        for _ in range(num_substeps):
+        for substep in range(num_substeps):
+
+            #Inner loop: MuJoCo's free-joint angular velocity is already in the body frame (the gyro)
+            if inner_loop is not None and substep % loop_substeps == 0:
+                self.data.ctrl[:] = np.clip(inner_loop(command, self.data.qvel[3:6]), 0.0, 100.0)
 
             #One physics substep with rotor drag
             self.apply_rotor_drag()
