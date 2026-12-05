@@ -273,6 +273,7 @@ class MujocoDroneSim:
 
         num_substeps = round(duration / self.physics_dt)
         contact_force_sum = np.zeros(3)
+        rotor_thrust_sum = np.zeros(4)
         for substep in range(num_substeps):
 
             #Inner loop: MuJoCo's free-joint angular velocity is already in the body frame (the gyro)
@@ -293,6 +294,7 @@ class MujocoDroneSim:
                     print("WARNING:", self.crash_message)
             else:
                 contact_force_sum += contact_force
+            rotor_thrust_sum += self.data.act
 
 
             #Every 0.01 s, record the pose for the finite-difference state
@@ -305,6 +307,9 @@ class MujocoDroneSim:
         #Contact force averaged over the whole step, like the GNN's training labels (a single substep catches
         #the pad mid-hop while it slides, reading 0 or a spike)
         self.contact_force = contact_force_sum / max(num_substeps, 1)
+        #Each rotor's thrust (after the motor lag) averaged over the step, what the motors actually ran at
+        #(on hardware: the ESCs' rpm telemetry)
+        self.mean_rotor_thrust = rotor_thrust_sum / max(num_substeps, 1)
         return self.get_state()
 
 

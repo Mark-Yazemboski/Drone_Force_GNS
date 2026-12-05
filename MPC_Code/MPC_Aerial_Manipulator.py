@@ -15,6 +15,7 @@ from MPC_controller import mpc_control, mpc_control_batched, STATE_SIZE, INPUT_S
 import warnings
 from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_effective_speeds, motor_lag_factors
 from inner_loop import InnerLoop, InnerLoopConfig
+from friction_estimator import FrictionScaleEstimator
 import MPC_controller
 from utilities import quat_to_rot_matrix_np
 
@@ -94,11 +95,18 @@ CONTROL_INPUT = "rates"
 RATE_GAIN = (20.0, 20.0, 8.0)
 INNER_LOOP_DT = 0.002
 
-#FRICTION_MARGIN: the MPC plans with the model's friction (contact forces along the wall) scaled by this, and sizes
-#the push with mu scaled by it too. The model learned mu ~0.32-0.35 against MuJoCo's 0.40, so its friction ran 10% low
-#to 5% high; sliding sideways on the quad needs ~all its yaw torque, and 10% too little friction in the plan meant the
-#plan thought it had yaw to spare when it didn't (horizontal seed 1234). 1 = the model as learned.
-FRICTION_MARGIN = 1.15
+#Friction scale: the MPC plans with the model's friction (contact forces along the wall) scaled by this, and sizes the
+#push with mu scaled by it too. The model learned mu ~0.32-0.35 against MuJoCo's 0.40, so its friction ran 10% low to 5%
+#high; sliding sideways on the quad needs ~all its yaw torque, so a plan with too little friction thinks it has yaw to
+#spare when it doesn't. Fixed margins, horizontal seeds 7 / 42 / 1234: 1.0 ran away on 1234, 1.10 crashed 7 after the
+#slide, 1.15 was clean on all three (but yawed 16 deg on 42).
+#   ESTIMATE_FRICTION: True = estimate the scale online from the measured motion while the pad slides
+#                      (friction_estimator.py), starting from FRICTION_MARGIN; False = FRICTION_MARGIN, fixed
+#   FRICTION_ESTIMATOR: the estimator's settings (see friction_estimator.py)
+FRICTION_MARGIN = 1.0
+ESTIMATE_FRICTION = True
+FRICTION_ESTIMATOR = dict(time_constant=0.3, bias_time_constant=0.5, prior_weight=0.3, limits=(0.7, 1.5),
+                          min_slide_speed=0.02, min_normal_force=0.3, settle_steps=3, off_wall_gap=0.01)
 
 #Contact tuning (overrides MPC_controller's defaults, so different values can run side by side; see MPC_controller.py)
 #   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force
@@ -148,6 +156,8 @@ def save_run_data(steps_done):
              reference_time=trajectory_generator.reference_time,
              mujoco_friction=mujoco_friction_history[:steps_done + 1],
              predicted_friction=predicted_friction_history[:steps_done + 1],
+             friction_scale=friction_scale_history[:steps_done + 1],
+             friction_estimate_updated=friction_estimate_updated[:steps_done + 1],
              rotor_speeds=rotor_speed_history[:steps_done + 1],
              control_input=CONTROL_INPUT,
              planned_outputs=planned_output_history[:steps_done + 1],
@@ -210,7 +220,8 @@ if COMPILE_ROLLOUT:
 if COMPILE_JACOBIANS:
     model.enable_compile(rollout=False, jacobians=True, jacobian_mode=JACOBIAN_COMPILE_MODE)
 model.analytic_jacobians = ANALYTIC_JACOBIANS
-model.friction_margin = model_cpu.friction_margin = FRICTION_MARGIN
+model.set_friction_scale(FRICTION_MARGIN)
+model_cpu.set_friction_scale(FRICTION_MARGIN)
 if GRAPH_JACOBIANS or GRAPH_ROLLOUT:
     model.enable_cuda_graphs(jacobians=GRAPH_JACOBIANS, rollout=GRAPH_ROLLOUT, compile_rollout=COMPILE_GRAPH_ROLLOUT)
 
@@ -270,6 +281,12 @@ if rates_input:
     model.motor_lag = motor_lag_factors(MPC_dt)
     hover_command = np.array([model.cfg.k_f * np.sum(hover_input ** 2), 0.0, 0.0, 0.0])
 
+#The friction estimator runs on the CPU model, one model step per MPC step
+friction_estimator = None
+if ESTIMATE_FRICTION:
+    assert MPC_dt_multiple == 1, "the friction estimator compares one model step with one MPC step"
+    friction_estimator = FrictionScaleEstimator(model_cpu, initial=FRICTION_MARGIN, **FRICTION_ESTIMATOR)
+
 #The simulation steps once per MPC step. The sim records the pose for its finite-difference velocities once per
 #model step (model.dt), so a sim step shorter than the MPC step would hand the MPC a state up to one sim step old.
 simulation_dt = MPC_dt
@@ -283,6 +300,7 @@ settings = dict(
     model_path=str(Trained_model_path), contact_cutoff_gap=CONTACT_CUTOFF_GAP,
     simulation_dt=simulation_dt, MPC_dt_multiple=MPC_dt_multiple, horizon_length=Horizon_length,
     control_input=CONTROL_INPUT, rate_gain=list(RATE_GAIN), inner_loop_dt=INNER_LOOP_DT, friction_margin=FRICTION_MARGIN,
+    estimate_friction=ESTIMATE_FRICTION, friction_estimator=FRICTION_ESTIMATOR,
     command_tolerance=MPC_controller.COMMAND_TOLERANCE.tolist(),
     command_change_tolerance=MPC_controller.COMMAND_CHANGE_TOLERANCE.tolist(),
     command_change_limit=MPC_controller.COMMAND_CHANGE_LIMIT.tolist(),
@@ -347,6 +365,10 @@ mujoco_friction_history = np.full((len(t) + 1, 3), np.nan)
 rotor_speed_history = np.full((len(t) + 1, 4), np.nan)     #the sim's rotor speeds (thrust / k_f, after the motor lag)
 rotor_speed_history[0] = hover_input
 predicted_friction_history = np.full((len(t) + 1, 3), np.nan)
+
+#The friction scale the MPC planned with at each step, and whether the estimator updated it there (pad sliding)
+friction_scale_history = np.full(len(t) + 1, float(FRICTION_MARGIN))
+friction_estimate_updated = np.zeros(len(t) + 1, dtype=bool)
 
 #What the QP planned at each MPC step: the predicted outputs over the whole horizon (for the plan plots)
 planned_output_history = np.full((len(t) + 1, Horizon_length + 1, 17), np.nan, dtype=np.float32)
@@ -421,6 +443,13 @@ for time_step in t:
         motor_speed_squared = next_motor_speed_squared
     rotor_speed_history[time_step_index + 1] = np.sqrt(motor_speed_squared)
     mujoco_friction_history[time_step_index + 1] = sim.get_friction_force()
+
+    #The friction estimator's data for this step: the state before it, the rotor speeds the motors actually ran at
+    #(their mean thrust over the step / k_f; on hardware, the ESCs' rpm telemetry), and the state now. It runs during
+    #the MPC update, while the CPU waits on the GPU.
+    if friction_estimator is not None:
+        friction_estimator.start(state_vector[time_step_index], np.sqrt(np.maximum(sim.mean_rotor_thrust, 0.0) / model.cfg.k_f),
+                                 state_vector_current)
     timing_history["mujoco_step"][time_step_index] = timer(device) - section_start
     print(f"  force prediction: {predict_time:.3f} s | MuJoCo step: {timing_history['mujoco_step'][time_step_index]:.3f} s")
 
@@ -470,14 +499,17 @@ for time_step in t:
                               torch.as_tensor(motor_speed_squared, dtype=torch.float32, device=model.device),
                               MPC_dt_multiple)
             (nominal_states, nominal_outputs, A_all, B_all, C_all, D_all, effective_input_sequence, rotor_commands,
-             rotor_from_dx, rotor_from_du, unclipped_rotor_commands) = model.rollout_and_linearize_rates(*rate_arguments)
+             rotor_from_dx, rotor_from_du, unclipped_rotor_commands) = model.rollout_and_linearize_rates(
+                *rate_arguments, while_waiting=friction_estimator.update if friction_estimator else None)
             if time_step_index == 0:
                 for _ in range(GRAPH_WARMUP_REPLAYS):
                     model.rollout_and_linearize_rates(*rate_arguments)
             rollout_time, linearize_time = timer(device) - section_start, 0.0
             section_start = timer(device)
         else:
-            merged = model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple) if rollout_model is model else None
+            merged = model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple,
+                                                 while_waiting=friction_estimator.update if friction_estimator else None
+                                                 ) if rollout_model is model else None
             if merged is not None:
                 nominal_states, nominal_outputs, A_all, B_all, C_all, D_all = merged
                 rollout_time, linearize_time = timer(device) - section_start, 0.0
@@ -505,6 +537,16 @@ for time_step in t:
                     #the CPU-only startup its first replays ran ~60% slower (22 ms instead of 13-14 ms for ~7 updates)
                     for _ in range(GRAPH_WARMUP_REPLAYS + 1):
                         model.rollout_and_linearize(torch_state, torch_inputs, MPC_dt_multiple)
+
+        #The friction estimator's new scale (it already ran while the CPU waited, unless nothing on the GPU did) goes to
+        #the GPU model and the push's mu for the next update; this update planned with the one before
+        if friction_estimator is not None:
+            friction_scale = friction_estimator.update()
+            model.set_friction_scale(friction_scale)
+            model_params["mu"] = model.friction_mu * friction_scale
+            friction_scale_history[time_step_index + 1] = friction_scale
+            friction_estimate_updated[time_step_index + 1] = friction_estimator.updated
+            print(f"  friction scale: {friction_scale:.3f}" + (" (sliding, updated)" if friction_estimator.updated else ""))
 
         #Lists of numpy arrays, one entry per horizon step, the way mpc_control expects them
         A_list = list(to_np(A_all))

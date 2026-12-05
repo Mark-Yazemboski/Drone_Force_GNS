@@ -95,9 +95,10 @@ class Drone_Dynamics:
         self.motor_kf = float(self.model.params.k_f)
         self.motor_km = float(self.model.params.k_m)        
         self.friction_mu = float(torch.exp(checkpoint["phys"]["log_mu"]))     #learned friction coefficient
-        #Scales the model's friction (the contact forces along the wall) for planning; 1 = as learned. A margin above 1
-        #makes the MPC plan for more friction than the model predicts (set by the run file's FRICTION_MARGIN)
-        self.friction_margin = 1.0
+        #Scales the model's friction (the contact forces along the wall); 1 = as learned. Set by the run file (a fixed
+        #margin, or the friction estimator's latest value) through set_friction_scale. A tensor, so the CUDA graphs
+        #and compiled steps read its current value on every replay instead of keeping the one they were recorded with.
+        self.friction_scale = torch.ones((), device=self.device)
 
         #Computes the pad offset and rod unit vector in the body frame.
         self.pad_offset = self.tip_location - self.com_location
@@ -282,6 +283,10 @@ class Drone_Dynamics:
 
         return a_nc, alpha_nc
 
+    def set_friction_scale(self, value):
+        #In place, so the recorded CUDA graphs see it
+        self.friction_scale.fill_(float(value))
+
     def predict_contact_force(self, state_vector, rotor_speeds):
         #Contact force the model predicts over the next step for ONE state (no gradients):
         #normal force (N, scalar) and friction (N, world-frame vector in the wall plane)
@@ -333,19 +338,21 @@ class Drone_Dynamics:
         F_contact = self.model.to_newtons(contact["F"])                                     # (B, 3)
         tau_contact = self.model.to_newtons(contact["tau"])                                 # (B, 3)
 
-        #Friction margin: every node's friction scaled by friction_margin, and the net wrench with it
-        if self.friction_margin != 1.0:
-            extra = (self.friction_margin - 1.0) * F_friction
-            F_friction = F_friction + extra
-            F_contact = F_contact + extra.sum(1)
-            tau_contact = tau_contact + torch.cross(node_offsets, extra, dim=-1).sum(1)
+        #Friction scale: every node's friction scaled by friction_scale, and the net wrench with it. The friction as
+        #learned (scale 1) is kept too: it's how the wrench changes per unit of scale (what the friction estimator uses).
+        friction_learned = F_friction
+        extra = (self.friction_scale - 1.0) * F_friction
+        F_friction = F_friction + extra
+        F_contact = F_contact + extra.sum(1)
+        tau_contact = tau_contact + torch.cross(node_offsets, extra, dim=-1).sum(1)
 
         #Compute the normal component of the net contact force about the COM.
         F_Normal_total = F_contact @ n                                                      # (B,)
 
         #Return the computed contact forces and wrenches along with the gate values, and the per-node normal and friction forces.
         return dict(F_Normal_total=F_Normal_total, F_friction=F_friction, F_normal=F_normal,
-                    F_contact=F_contact, tau_contact=tau_contact, gate=contact["gate"][..., 0])
+                    F_contact=F_contact, tau_contact=tau_contact, gate=contact["gate"][..., 0],
+                    friction_learned=friction_learned, node_offsets=node_offsets)
 
     def rigid_body_integrator_euler(self, F_total, tau_total, state_vector, R_cur):
         #Takes in the total force and torque acting on the rigid body, the current state vector,
@@ -462,7 +469,8 @@ class Drone_Dynamics:
         info = dict(F_n=contact["F_Normal_total"],          # keep the gradient
             gate=contact["gate"].detach(),
             F_contact=contact["F_contact"].detach(),
-            F_thrust=F_thr_N.detach(), F_aero=F_aero_N.detach())
+            F_thrust=F_thr_N.detach(), F_aero=F_aero_N.detach(),
+            friction_learned=contact["friction_learned"].detach(), node_offsets=contact["node_offsets"].detach())
 
         return F_total, tau_total, R_curr, info
 
@@ -606,13 +614,15 @@ class Drone_Dynamics:
         return torch.stack(states), torch.stack(outputs)
 
 
-    def rollout_and_linearize(self, state_vector, input_sequence, MPC_dt_multiple):
+    def rollout_and_linearize(self, state_vector, input_sequence, MPC_dt_multiple, while_waiting=None):
         #The rollout (with outputs) and linearize_horizon (with the final outputs) as ONE CUDA graph, with everything
         #copied to the CPU in one transfer: one replay instead of two, no wait between them, and one copy instead of
         #one per array. Only once both separate graphs are recorded and checked (so the first MPC update goes the
         #normal way); the merged graph is then checked against running the same thing normally on its first call.
         #Returns numpy arrays: nominal states (N+1, 19), outputs (N+1, 17, the last one the final state's, without
         #normal force), A, B, C, D (C has N+1 entries); None when it isn't available (the caller does it separately).
+        #while_waiting: called after the graph is launched and before its results are copied, so CPU work (the
+        #friction estimator) runs while the GPU works
         recorded = {key[0] for key in self._graphs}
         if ("rollout_linearize" not in self._graph_names or "jacobians" not in recorded
                 or not {"rollout", "rollout_compiled"} & recorded & self._graph_names):
@@ -621,6 +631,8 @@ class Drone_Dynamics:
                                   (MPC_dt_multiple,))
         if packed is None:
             return None
+        if while_waiting is not None:
+            while_waiting()
         flat = packed[0].cpu().numpy()
         shapes = self._packed_shapes[len(input_sequence)]
         sizes = [int(np.prod(shape)) for shape in shapes]
@@ -679,12 +691,12 @@ class Drone_Dynamics:
         self._packed_shapes[("rates", len(commands))] = [tuple(part.shape) for part in parts]
         return (torch.cat([part.reshape(-1) for part in parts]),)
 
-    def rollout_and_linearize_rates(self, state_vector, commands, speed_squared, MPC_dt_multiple):
+    def rollout_and_linearize_rates(self, state_vector, commands, speed_squared, MPC_dt_multiple, while_waiting=None):
         #Everything the MPC needs for one update with thrust + body rate commands, as numpy arrays: nominal states
         #(N+1, 19), outputs (N+1, 17), A, B, C, D (linearized at the effective rotor speeds), effective speeds (N, 4),
         #rotor speed commands (N, 4), the rotor commands' derivatives with respect to the error state (N, 4, 18)
         #and the command (N, 4), and the rotor commands before the rotor limits (N, 4, what the MPC keeps in them). On the GPU as one CUDA graph (compiled step first, then the plain one), each checked
-        #on its first call; otherwise run normally.
+        #on its first call; otherwise run normally. while_waiting: as in rollout_and_linearize.
         arguments = (state_vector, commands, speed_squared)
         if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:
             states, _, effective, _ = self.rollout_rates(*arguments, MPC_dt_multiple)
@@ -700,6 +712,8 @@ class Drone_Dynamics:
                     break
         if packed is None:
             packed = self.rollout_linearize_rates_packed(*arguments, MPC_dt_multiple, False)
+        if while_waiting is not None:
+            while_waiting()
         flat = packed[0].cpu().numpy()
         shapes = self._packed_shapes[("rates", len(commands))]
         sizes = [int(np.prod(shape)) for shape in shapes]

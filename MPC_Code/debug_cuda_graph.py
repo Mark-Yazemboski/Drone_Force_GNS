@@ -4,7 +4,7 @@ Python process (a failed recording leaves CUDA in a broken state for the rest of
 error. The pieces go from small to the whole thing, so the first one that fails points at the culprit.
 
 Run (from the MPC_Code folder, on a GPU node):
-    python debug_cuda_graph.py MPC_Model/diff_rate_20ms_final_multi_4.pt
+    python debug_cuda_graph.py MPC_Model/20ms_L64_mp32_final.pt
 """
 
 import subprocess
@@ -13,9 +13,12 @@ import sys
 import numpy as np
 import torch
 
+from model import matches_reference
+
 TESTS = ["rollout_step", "perturb", "propagate", "outputs", "state_error", "backward", "vjp", "jacrev_small",
          "jacobians", "jacobians_thread_local", "jacobians_final", "jacobians_analytic", "model_graph_jacobians",
-         "model_graph_rollout", "model_graph_rollout_compiled", "model_graph_rates", "model_graph_rates_compiled"]
+         "model_graph_rollout", "model_graph_rollout_compiled", "model_graph_rates", "model_graph_rates_compiled",
+         "model_graph_rates_friction_scale", "model_graph_rates_compiled_friction_scale"]
 
 
 def setup(model_path, N=25):
@@ -81,11 +84,14 @@ def run_test(name, model_path):
             end = np.exp(-model.dt / 0.025)
             model.motor_lag = (end, 0.025 / model.dt * (1.0 - end))
             model.analytic_jacobians = True
-            model.enable_cuda_graphs(jacobians=True, rollout=True, compile_rollout=name.endswith("compiled"))
+            model.enable_cuda_graphs(jacobians=True, rollout=True, compile_rollout="compiled" in name)
             hover = model.calculate_hover_inputs().to(states.device)
             commands = torch.zeros(len(inputs), 4, device=states.device)
             commands[:, 0] = model.cfg.k_f * (hover ** 2).sum() * 1.01
-            call = lambda: model.rollout_and_linearize_rates(states[0], commands, hover ** 2, 1)
+            start = states[0].clone()
+            if name.endswith("friction_scale"):
+                start[[4, 14]] = 0.1     #sliding along the wall at 0.1 m/s, so the friction matters
+            call = lambda: model.rollout_and_linearize_rates(start, commands, hover ** 2, 1)
         elif name.endswith("jacobians"):
             #With the analytic derivatives, as the MPC runs it (checked against autograd, then recorded)
             model.analytic_jacobians = True
@@ -97,6 +103,18 @@ def run_test(name, model_path):
         for _ in range(3):
             call()
         torch.cuda.synchronize()
+        if name.endswith("friction_scale"):
+            #The friction estimator changes the friction scale between replays: the recorded graph has to use the new
+            #value, not the one it was recorded with
+            before = [torch.as_tensor(part) for part in call()]
+            model.set_friction_scale(1.3)
+            replayed = [torch.as_tensor(part) for part in call()]
+            model._graph_names.clear()
+            reference = [torch.as_tensor(part) for part in call()]
+            change = max((a - b).abs().max().item() for a, b in zip(before, reference))
+            print(f"friction scale 1 -> 1.3 changes the outputs by up to {change:.2e}")
+            if change == 0 or not matches_reference("CUDA graph after a friction scale change", replayed, reference):
+                raise RuntimeError("the CUDA graph didn't pick up the new friction scale")
         return
     function = piece(name, model, states, inputs)
     mode = "thread_local" if name.endswith("thread_local") else "global"
@@ -125,7 +143,8 @@ if __name__ == "__main__":
     for name in TESTS:
         result = subprocess.run([sys.executable, __file__, model_path, "--test", name], capture_output=True, text=True)
         if result.returncode == 0 and "OK" in result.stdout:
-            messages = [line.strip() for line in result.stdout.splitlines() if "CUDA graph" in line or "analytic" in line]
+            messages = [line.strip() for line in result.stdout.splitlines()
+                        if "CUDA graph" in line or "analytic" in line or "friction scale" in line]
             print(f"{name:>28s}  OK" + "".join(f"\n{'':>30s}{message}" for message in messages))
         else:
             lines = [line for line in result.stderr.strip().splitlines() if "Error" in line or "error" in line]
