@@ -88,7 +88,7 @@ MPC_controller.HPIPM_WARM_START = HPIPM_WARM_START
 #            thrusts every INNER_LOOP_DT in the sim. The MPC predicts through the same loop (once per MPC step).
 #RATE_GAIN: the rate loop's gain per body axis (1/s); 20 gave ~60-85 ms to 63% with 5-8% overshoot in MuJoCo with the
 #25 ms motor lag. The thrust + rate input settings (tolerances, limits, trust region) are in MPC_controller.py.
-CONTROL_INPUT = "rates"
+CONTROL_INPUT = "rotor_speeds"
 RATE_GAIN = (20.0, 20.0, 20.0)
 INNER_LOOP_DT = 0.002
 
@@ -459,7 +459,7 @@ for time_step in t:
                               torch.as_tensor(motor_speed_squared, dtype=torch.float32, device=model.device),
                               MPC_dt_multiple)
             (nominal_states, nominal_outputs, A_all, B_all, C_all, D_all, effective_input_sequence, rotor_commands,
-             rotor_from_dx, rotor_from_du) = model.rollout_and_linearize_rates(*rate_arguments)
+             rotor_from_dx, rotor_from_du, unclipped_rotor_commands) = model.rollout_and_linearize_rates(*rate_arguments)
             if time_step_index == 0:
                 for _ in range(GRAPH_WARMUP_REPLAYS):
                     model.rollout_and_linearize_rates(*rate_arguments)
@@ -529,8 +529,8 @@ for time_step in t:
         #Outputs the computed input sequence for the current MPC step
         print("Computing MPC control input sequence...")
         #mpc_control builds the same QP one step at a time (easier to read); the batched version is much faster
-        rate_arguments = dict(rotor_commands=rotor_commands, command_jacobians=(rotor_from_dx, rotor_from_du),
-                              hover_command=hover_command) if rates_input else {}
+        rate_arguments = dict(rotor_commands=rotor_commands, hover_command=hover_command,
+                              command_jacobians=(rotor_from_dx, rotor_from_du, unclipped_rotor_commands)) if rates_input else {}
         input_sequence, planned_outputs = mpc_control_batched(A_list,B_list,C_list,D_list,nom_states,rollout_input_sequence,nom_outputs,input_vector_current, reference_window,hover_input,Horizon_length,MPC_GATE_D0,MPC_GATE_TAU, wall_normal_vector, model_params, motor_speed_squared, return_plan=True, qp_solver=QP_SOLVER, **rate_arguments)
         planned_output_history[time_step_index + 1] = planned_outputs
         for name, value in MPC_controller.last_timing.items():

@@ -662,16 +662,17 @@ class Drone_Dynamics:
                                                                         MPC_dt_multiple, step=step)
         A, B, C, D, _, jacobian_outputs = self.jacobian_function(MPC_dt_multiple)(states, effective, MPC_dt_multiple, True)
         from_state, from_command = self.inner_loop.speed_command_jacobians(states[:-1], commands)
+        unclipped = self.inner_loop.unclipped_speed_commands(states[:-1], commands)
         parts = (states, torch.cat([outputs, jacobian_outputs[-1:]]), A, B, C, D, effective, rotor_commands,
-                 from_state, from_command)
+                 from_state, from_command, unclipped)
         self._packed_shapes[("rates", len(commands))] = [tuple(part.shape) for part in parts]
         return (torch.cat([part.reshape(-1) for part in parts]),)
 
     def rollout_and_linearize_rates(self, state_vector, commands, speed_squared, MPC_dt_multiple):
         #Everything the MPC needs for one update with thrust + body rate commands, as numpy arrays: nominal states
         #(N+1, 19), outputs (N+1, 17), A, B, C, D (linearized at the effective rotor speeds), effective speeds (N, 4),
-        #rotor speed commands (N, 4), and the rotor commands' derivatives with respect to the error state (N, 4, 18)
-        #and the command (N, 4). On the GPU as one CUDA graph (compiled step first, then the plain one), each checked
+        #rotor speed commands (N, 4), the rotor commands' derivatives with respect to the error state (N, 4, 18)
+        #and the command (N, 4), and the rotor commands before the rotor limits (N, 4, what the MPC keeps in them). On the GPU as one CUDA graph (compiled step first, then the plain one), each checked
         #on its first call; otherwise run normally.
         arguments = (state_vector, commands, speed_squared)
         if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:

@@ -9,12 +9,18 @@
 #Rate loop (P on the rate error plus the gyroscopic feedforward, no integrator for now):
 #   torque = I K (rates_cmd - rates) + rates x I rates
 #Allocation: the wanted body wrench [force, torque] -> rotor thrusts with the pseudo-inverse of the allocation matrix
-#(exact for any wrench the rotors can make: for the quad that's force along body z only), clipped to the rotor limits.
+#(exact for any wrench the rotors can make: for the quad that's force along body z only). When the rotors can't make
+#all of it, yaw goes first, as in PX4's mixer: thrust, roll and pitch are allocated, then as much of the yaw torque as
+#still fits inside the rotor limits, then anything still outside is clipped. (Yaw authority comes only from the rotors'
+#drag torque, so it's the axis that saturates; clipping each rotor on its own would trade roll and pitch for yaw.)
 
 from dataclasses import dataclass
 import numpy as np
 import torch
 from utilities import quat_to_rot_matrix
+
+
+JACOBIAN_SPEED_FLOOR = 100.0    # rad/s
 
 
 @dataclass
@@ -58,17 +64,33 @@ class InnerLoop:
         return torch.cat([force, torque], dim=-1)
 
     def rotor_thrusts(self, command, rates, clip=True):
-        #command (B, 4 or 6), rates (B, 3) -> rotor thrusts (B, rotors), N
-        thrusts = self.wrench(command, rates) @ self.allocation_inverse.T
-        if clip:
-            thrusts = thrusts.clamp(self.config.min_thrust, self.config.max_thrust)
-        return thrusts
+        #command (B, 4 or 6), rates (B, 3) -> rotor thrusts (B, rotors), N. clip=False: the plain allocation, limits
+        #ignored
+        wrench = self.wrench(command, rates)
+        if not clip:
+            return wrench @ self.allocation_inverse.T
+        low, high = self.config.min_thrust, self.config.max_thrust
+        base = wrench[..., :5] @ self.allocation_inverse[:, :5].T
+        yaw = wrench[..., 5:] * self.allocation_inverse[:, 5]
+        #The largest share of the yaw torque (0 to 1) that keeps every rotor inside its limits
+        room = torch.where(yaw > 0, high - base, low - base)
+        share = torch.where(yaw.abs() > 1e-9, room / torch.where(yaw.abs() > 1e-9, yaw, torch.ones_like(yaw)),
+                            torch.full_like(yaw, 1e9))
+        share = share.clamp(0.0, 1.0).amin(dim=-1, keepdim=True)
+        return (base + share * yaw).clamp(low, high)
 
     def speed_commands(self, state, command):
         #For the MPC's prediction: the model's state (B, 19, angular velocity in the world frame at 10:13) and the
         #command (B, 4 or 6) -> the rotor speed commands (B, rotors), rad/s
         rates = (state[:, 10:13].unsqueeze(-2) @ quat_to_rot_matrix(state[:, 6:10])).squeeze(-2)    # R^T w
         return torch.sqrt(self.rotor_thrusts(command, rates) / self.k_f)
+
+    def unclipped_speed_commands(self, state, command):
+        #speed_commands without the rotor limits (and without the yaw-first desaturation): sign(thrust) sqrt(|thrust| / k_f).
+        #What the MPC keeps inside the rotor limits, so the inner loop's own limiting rarely has to act.
+        rates = (state[:, 10:13].unsqueeze(-2) @ quat_to_rot_matrix(state[:, 6:10])).squeeze(-2)
+        thrusts = self.rotor_thrusts(command, rates, clip=False)
+        return torch.sign(thrusts) * torch.sqrt(thrusts.abs() / self.k_f)
 
     def speed_command_jacobians(self, state, command):
         #Derivatives of speed_commands with respect to the model's 18-number error state (attitude as
@@ -77,16 +99,16 @@ class InnerLoop:
         #   torque = I K (rates_cmd - rates) + rates x I rates:  d torque = I K d rates_cmd + (G - I K) d rates,
         #            G = [rates]x I - [I rates]x
         #   thrusts = pinv(allocation) [force; torque],   speed = sqrt(thrust / k_f):  d speed = d thrust / (2 k_f speed)
-        #A rotor at its thrust limit doesn't move (its rows are 0).
+        #Taken without the rotor limits (the MPC keeps the commands inside them), with the speed floored at
+        #JACOBIAN_SPEED_FLOOR so a rotor near zero thrust doesn't blow the derivative up.
         #Returns (B, rotors, 18) and (B, rotors, 4 or 6).
         R = quat_to_rot_matrix(state[:, 6:10])
         R_T = R.transpose(-1, -2)
         world_rates = state[:, 10:13]
         rates = (R_T @ world_rates.unsqueeze(-1)).squeeze(-1)
         raw = self.wrench(command, rates) @ self.allocation_inverse.T
-        inside = (raw > self.config.min_thrust) & (raw < self.config.max_thrust)
-        speeds = torch.sqrt(raw.clamp(self.config.min_thrust, self.config.max_thrust) / self.k_f)
-        per_thrust = inside / (2.0 * self.k_f * speeds.clamp_min(1.0))                       # (B, rotors)
+        speeds = torch.sqrt(raw.abs() / self.k_f)
+        per_thrust = 1.0 / (2.0 * self.k_f * speeds.clamp_min(JACOBIAN_SPEED_FLOOR))         # (B, rotors)
 
         inertia_gain = self.inertia * self.rate_gain                                          # I K
         gyroscopic = skew(rates) @ self.inertia - skew(rates @ self.inertia.T)

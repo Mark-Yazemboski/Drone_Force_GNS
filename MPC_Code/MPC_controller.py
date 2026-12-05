@@ -125,7 +125,7 @@ COMMAND_CHANGE_TOLERANCE = np.array([100.0, 30.0, 30.0, 30.0])
 COMMAND_CHANGE_LIMIT     = np.array([500.0, 300.0, 300.0, 300.0])
 COMMAND_TRUST_REGION     = np.array([5.0, 2.0, 2.0, 2.0])
 RATE_LIMIT               = 6.0
-SLACK_WEIGHT_ROTOR       = 10.0
+SLACK_WEIGHT_ROTOR       = 100.0
 
 
 #Per-step versions of the per-second rate settings, for an MPC step of dt seconds
@@ -912,8 +912,9 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #   rotor speed commands (the default): nominal_input (N, 4) are the rotor commands themselves
     #   thrust + body rates (rotor_commands given): nominal_input (N, 4) are [thrust, p, q, r] commands, rotor_commands
     #     (N, 4) the rotor speed commands the inner loop gives for them along the nominal rollout, command_jacobians
-    #     (from_state (N, 4, 18), from_command (N, 4, 4)) their derivatives (InnerLoop.speed_command_jacobians), and
-    #     hover_command (4,) the command at hover. Linearized, the rotor commands change by
+    #     (from_state (N, 4, 18), from_command (N, 4, 4), unclipped (N, 4)) their derivatives
+    #     (InnerLoop.speed_command_jacobians) and their values before the rotor limits, and hover_command (4,) the
+    #     command at hover. Linearized, the rotor commands change by
     #     from_state dx + from_command du, and that replaces du wherever the rotor speeds enter.
     #model_params: dict(k_f, mass, gravity, mu, contact_radius, dt, mixer, pad_offset) from the model, for the stuck push,
     #the approach speed, the motor lag (dt is the MPC step), and the input cost (mixer: rotor thrusts -> thrust and
@@ -981,7 +982,7 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #The rotor commands' change: d_rotor = rotor_from_dx dx + rotor_from_du du (just du for rotor commands: None)
     rotor_from_dx = rotor_from_du = None
     if rates:
-        rotor_from_dx, rotor_from_du = (np.asarray(M, dtype=float)[:N] for M in command_jacobians)
+        rotor_from_dx, rotor_from_du, unclipped_rotor = (np.asarray(M, dtype=float)[:N] for M in command_jacobians)
 
     def through_rotors(steps, g):
         #Rows on xi_k for g (m, 4) d_omega_k: the effective speeds' change, d_omega = omega_u d_rotor + omega_z z
@@ -1052,13 +1053,15 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     qp.constraint("input_change", np.repeat(input_steps, nu), change_rows,
                   -change_limit - nominal_change, change_limit - nominal_change)
 
-    #Thrust + rates: the rotor commands the inner loop will give stay within the rotors' limits (soft)
+    #Thrust + rates: the rotor commands the inner loop will give stay within the rotors' limits (soft). On the commands
+    #before the limits, so a plan that would saturate a rotor is seen as one (the inner loop's limiting is a backstop)
     if rates:
         rotor_rows = np.zeros((N, nu, STAGE_WIDTH))
         rotor_rows[:, :, DX] = rotor_from_dx
         rotor_rows[:, :, DU] = rotor_from_du
-        qp.constraint("rotor_commands", np.repeat(input_steps, nu), rotor_rows, (MOTOR_MIN - nominal_rotor).ravel(),
-                      (MOTOR_MAX - nominal_rotor).ravel(), slack_weight=SLACK_WEIGHT_ROTOR)
+        qp.constraint("rotor_commands", np.repeat(input_steps, nu), rotor_rows.reshape(N * nu, STAGE_WIDTH),
+                      (MOTOR_MIN - unclipped_rotor).ravel(), (MOTOR_MAX - unclipped_rotor).ravel(),
+                      slack_weight=SLACK_WEIGHT_ROTOR)
 
     #Normal force error whenever the pad is at the wall, over the whole trajectory (the reference
     #force is 0 outside the contact phase, so touching the wall when it shouldn't costs the same everywhere)
@@ -1174,7 +1177,7 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     #Optimized input sequence = nominal + deviation
     du = xi[:N, DU]
     input_sequence = du + nominal_input[:N]
-    first_rotor_commands = nominal_rotor[0] + (rotor_from_du[0] @ du[0] if rates else du[0])
+    first_rotor_commands = unclipped_rotor[0] + rotor_from_du[0] @ du[0] if rates else nominal_rotor[0] + du[0]
     log_solution(slack_maxes, first_rotor_commands, du[0], trust_region)
     #The outputs the QP planned on with those inputs
     planned_outputs = y_nominal + np.einsum("kyc,kc->ky", outputs, xi)
