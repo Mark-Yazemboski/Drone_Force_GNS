@@ -88,7 +88,7 @@ MPC_controller.HPIPM_WARM_START = HPIPM_WARM_START
 #            thrusts every INNER_LOOP_DT in the sim. The MPC predicts through the same loop (once per MPC step).
 #RATE_GAIN: the rate loop's gain per body axis (1/s); 20 gave ~60-85 ms to 63% with 5-8% overshoot in MuJoCo with the
 #25 ms motor lag. The thrust + rate input settings (tolerances, limits, trust region) are in MPC_controller.py.
-CONTROL_INPUT = "rotor_speeds"
+CONTROL_INPUT = "rates"
 RATE_GAIN = (20.0, 20.0, 20.0)
 INNER_LOOP_DT = 0.002
 
