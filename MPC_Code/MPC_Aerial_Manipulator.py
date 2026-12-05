@@ -98,7 +98,7 @@ INNER_LOOP_DT = 0.002
 #the push with mu scaled by it too. The model learned mu ~0.32-0.35 against MuJoCo's 0.40, so its friction ran 10% low
 #to 5% high; sliding sideways on the quad needs ~all its yaw torque, and 10% too little friction in the plan meant the
 #plan thought it had yaw to spare when it didn't (horizontal seed 1234). 1 = the model as learned.
-FRICTION_MARGIN = 1.2
+FRICTION_MARGIN = 1.15
 
 #Contact tuning (overrides MPC_controller's defaults, so different values can run side by side; see MPC_controller.py)
 #   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force
