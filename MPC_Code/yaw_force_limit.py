@@ -5,8 +5,9 @@ Sliding along the wall, kinetic friction (mu F_n, against the slide) acts at the
 horizontal part is a yaw torque: mu F_n x lever x (horizontal share of the slide). The most yaw torque the drone can
 make comes from its own geometry: a small linear program over the rotor thrusts (the inner loop's allocation matrix,
 so tilted rotors count too) holding hover thrust with no roll or pitch torque. On the UA quad (yaw from rotor drag
-torque only), a 1 N horizontal slide took 68-78% of that maximum, and runs lost yaw control at 55-86% of it, since
-roll and pitch need the same rotor differentials. So for every step of the horizon, the reference F_n is lowered to
+torque only, and its forward COM costs some of it), that's ~0.18 N m, and a 1 N horizontal slide needs ~94% of it;
+runs that failed drifted off with the rotors at ~100% and nothing left to correct with (roll and pitch need the same
+rotor differentials). So for every step of the horizon, the reference F_n is lowered to
 what keeps the slide's yaw torque at `fraction` of the maximum, never below `min_force`. mu is the friction
 coefficient the MPC currently plans with (the friction estimator's), so a grippier wall lowers the cap on its own.
 
@@ -22,13 +23,15 @@ from inner_loop import allocation_matrix
 
 class YawForceLimit:
 
-    def __init__(self, cfg, pad_offset, wall_normal, rotor_limits, fraction=0.6, min_force=0.4, slide_speed=0.02):
+    def __init__(self, cfg, pad_offset, wall_normal, rotor_limits, fraction=0.8, min_force=0.4, slide_speed=0.02):
         #cfg: the drone config (mass, gravity, rotor geometry, k_f, k_m)
         #pad_offset: the pad from the COM, body frame, m
         #wall_normal: unit wall normal (world)
         #rotor_limits: (min, max) rotor speed, rad/s
-        #fraction: share of the maximum yaw torque the slide's friction may take
-        #min_force: lowest reference F_n the cap goes to, N
+        #fraction: share of the maximum yaw torque the slide's friction may take (0.8 leaves 20% for corrections; the
+        #clean runs used 5-10%)
+        #min_force: lowest reference F_n the cap goes to, N (keeps contact, and stays above the friction estimator's
+        #0.3 N contact threshold)
         #slide_speed: reference pad speed along the wall at which the full slide counts, m/s
         self.fraction, self.min_force, self.slide_speed = fraction, min_force, slide_speed
 

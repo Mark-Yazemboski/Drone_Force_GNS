@@ -1,5 +1,5 @@
 """
-Finds which part of the Jacobians can't be recorded as a CUDA graph. Each test records one piece, in its own
+Finds which part of the MPC's rollout + Jacobians can't be recorded as a CUDA graph. Each test records one piece, in its own
 Python process (a failed recording leaves CUDA in a broken state for the rest of that process), and prints OK or the
 error. The pieces go from small to the whole thing, so the first one that fails points at the culprit.
 
@@ -16,9 +16,8 @@ import torch
 from model import matches_reference
 
 TESTS = ["rollout_step", "perturb", "propagate", "outputs", "state_error", "backward", "vjp", "jacrev_small",
-         "jacobians", "jacobians_thread_local", "jacobians_final", "jacobians_analytic", "model_graph_jacobians",
-         "model_graph_rollout", "model_graph_rollout_compiled", "model_graph_rates", "model_graph_rates_compiled",
-         "model_graph_rates_friction_scale", "model_graph_rates_compiled_friction_scale"]
+         "jacobians", "jacobians_thread_local", "jacobians_final", "jacobians_analytic", "model_graph_rates",
+         "model_graph_rates_compiled", "model_graph_rates_friction_scale", "model_graph_rates_compiled_friction_scale"]
 
 
 def setup(model_path, N=25):
@@ -33,7 +32,7 @@ def setup(model_path, N=25):
     state[6] = 1.0
     state = torch.as_tensor(state, dtype=torch.float32, device=device)
     inputs = model.calculate_hover_inputs().to(device).expand(N, 4).contiguous() * 1.01
-    states, _ = model.rollout_plain(state, inputs, 1)
+    states = model.rollout(state, inputs, 1)
     return model, states, inputs
 
 
@@ -74,32 +73,21 @@ def piece(name, model, all_states, inputs):
 def run_test(name, model_path):
     model, states, inputs = setup(model_path)
     if name.startswith("model_graph"):
-        #Exactly what the MPC does: the model's own graph recording, checked against the normal version
-        if "rates" in name:
-            #Thrust + body rate commands: the rollout through the inner loop and the motor lag, the Jacobians and the
-            #inner loop's Jacobians as one graph (as CONTROL_INPUT = "rates" runs it)
-            from inner_loop import InnerLoop, InnerLoopConfig
-            model.inner_loop = InnerLoop(model.cfg, InnerLoopConfig(max_thrust=model.cfg.k_f * 1000.0 ** 2),
-                                         device=states.device)
-            end = np.exp(-model.dt / 0.025)
-            model.motor_lag = (end, 0.025 / model.dt * (1.0 - end))
-            model.analytic_jacobians = True
-            model.enable_cuda_graphs(jacobians=True, rollout=True, compile_rollout="compiled" in name)
-            hover = model.calculate_hover_inputs().to(states.device)
-            commands = torch.zeros(len(inputs), 4, device=states.device)
-            commands[:, 0] = model.cfg.k_f * (hover ** 2).sum() * 1.01
-            start = states[0].clone()
-            if name.endswith("friction_scale"):
-                start[[4, 14]] = 0.1     #sliding along the wall at 0.1 m/s, so the friction matters
-            call = lambda: model.rollout_and_linearize_rates(start, commands, hover ** 2, 1)
-        elif name.endswith("jacobians"):
-            #With the analytic derivatives, as the MPC runs it (checked against autograd, then recorded)
-            model.analytic_jacobians = True
-            model.enable_cuda_graphs(jacobians=True, rollout=False)
-            call = lambda: model.linearize_horizon(states, inputs, 1, with_final_outputs=True)
-        else:
-            model.enable_cuda_graphs(jacobians=False, rollout=True, compile_rollout=name.endswith("compiled"))
-            call = lambda: model.rollout(states[0], inputs, 1, with_outputs=True)
+        #Exactly what the MPC does: the rollout through the inner loop and the motor lag, the Jacobians and the inner
+        #loop's Jacobians as one graph, recorded by the model and checked against the normal version
+        from inner_loop import InnerLoop, InnerLoopConfig
+        model.inner_loop = InnerLoop(model.cfg, InnerLoopConfig(max_thrust=model.cfg.k_f * 1000.0 ** 2),
+                                     device=states.device)
+        end = np.exp(-model.dt / 0.025)
+        model.motor_lag = (end, 0.025 / model.dt * (1.0 - end))
+        model.enable_cuda_graphs(compile_step="compiled" in name)
+        hover = model.calculate_hover_inputs().to(states.device)
+        commands = torch.zeros(len(inputs), 4, device=states.device)
+        commands[:, 0] = model.cfg.k_f * (hover ** 2).sum() * 1.01
+        start = states[0].clone()
+        if name.endswith("friction_scale"):
+            start[[4, 14]] = 0.1     #sliding along the wall at 0.1 m/s, so the friction matters
+        call = lambda: model.rollout_and_linearize_rates(start, commands, hover ** 2, 1)
         for _ in range(3):
             call()
         torch.cuda.synchronize()

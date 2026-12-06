@@ -28,17 +28,17 @@ import numpy as np
 CONTACT_FORCE = 0.05        #N, MuJoCo normal force above this counts as touching
 TYPE_ORDER = ["push", "vertical", "horizontal", "circle"]
 #Parts of an MPC update, in order (timing_<name> in run_data.npz), for the breakdown
-TIMING_PARTS = ["reference", "rollout", "linearize", "outputs_copy", "checks", "qp_rows", "qp_setup", "qp_solve",
-                "qp_total", "mpc_total"]
+TIMING_PARTS = ["reference", "rollout", "outputs_copy", "qp_rows", "qp_setup", "qp_solve", "qp_total", "mpc_total"]
 
 
 def update_timing(data):
     #Each part's times over the MPC updates (s), without the first update (it includes torch.compile);
-    #None for runs saved before the timing was recorded
+    #None for runs saved before the timing was recorded, NaN for parts a run didn't record
     if "timing_mpc_total" not in data:
         return None
     updates = np.flatnonzero(np.isfinite(data["timing_mpc_total"]))[1:]
-    return {name: data["timing_" + name][updates] for name in TIMING_PARTS + ["qp_iterations"]}
+    return {name: data["timing_" + name][updates] if "timing_" + name in data else np.full(len(updates), np.nan)
+            for name in TIMING_PARTS + ["qp_iterations"]}
 
 
 def quat_to_rotation(q):

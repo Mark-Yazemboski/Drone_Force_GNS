@@ -25,7 +25,11 @@ JACOBIAN_SPEED_FLOOR = 100.0    # rad/s
 
 @dataclass
 class InnerLoopConfig:
-    rate_gain: tuple = (40.0, 40.0, 20.0)   # 1/s per body axis (roll, pitch, yaw): the rate error's time constant is 1/K
+    #rate_gain: 1/s per body axis (roll, pitch, yaw), the rate error's time constant is 1/K. 20 gave ~60-85 ms to 63% with
+    #5-8% overshoot in MuJoCo with the 25 ms motor lag. Yaw is softer (8): yaw authority is only the rotors' drag torque,
+    #and at 20 the yaw loop saturated the rotors while sliding sideways (horizontal seeds 7 and 42 crashed at 20,
+    #tracked to ~5 mm at 8).
+    rate_gain: tuple = (20.0, 20.0, 8.0)
     loop_dt: float = 0.002                  # s, how often the simulator runs the loop (500 Hz)
     min_thrust: float = 0.0                 # N per rotor
     max_thrust: float = 100.0               # N per rotor (the MuJoCo actuators' range)

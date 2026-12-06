@@ -106,13 +106,7 @@ class Drone_Dynamics:
 
         self.u_hover = self.calculate_hover_inputs()
 
-        #Compiled versions of the rollout step and the horizon Jacobians (enable_compile); None runs them as written
-        self._compiled_step = None
-        self._compiled_jacobians = None
-        self._compile_checked = dict(step=False, jacobians=False)
-
-        #CUDA graphs of the horizon Jacobians and the whole nominal rollout (enable_cuda_graphs): which are on, and the
-        #recorded graphs (one per horizon length)
+        #CUDA graphs (enable_cuda_graphs): which are on, and the recorded graphs (one per horizon length)
         self._graph_names = set()
         self._graphs = {}
         self._packed_shapes = {}
@@ -122,11 +116,10 @@ class Drone_Dynamics:
         self.inner_loop = None
         self.motor_lag = None
         self._gpu_rates_step = None
-        self._gpu_step = None
 
-        #Analytic derivatives for everything outside the networks (enable with analytic_jacobians = True;
-        #horizon_jacobians_analytic)
-        self.analytic_jacobians = False
+        #Analytic derivatives for everything outside the networks (horizon_jacobians_analytic), checked against full
+        #autograd on their first call and turned off if they differ
+        self.analytic_jacobians = True
         self._analytic_checked = False
 
         #Body-frame inertia and its inverse (the world-frame inverse is R I^-1 R^T, so no solve is needed)
@@ -134,61 +127,21 @@ class Drone_Dynamics:
         self.I_body_inv = torch.linalg.inv(self.I_body)
 
 
-    def enable_compile(self, rollout=True, jacobians=True, jacobian_mode="default"):
-        #Compiles the two hot paths with torch.compile: the rollout step and the horizon Jacobians. Each compiles on its
-        #first call (about a minute each), then runs as one fused graph instead of hundreds of small ops; both trace
-        #as a single graph with no breaks. jacobian_mode="reduce-overhead" adds CUDA graphs on the GPU (removes the
-        #per-kernel launch overhead), but gave wrong state Jacobians on the GPU; "default" is plain compiled kernels.
-        #The first compiled call of each is checked against the uncompiled version (check_compiled).
-        if rollout:
-            self._compiled_step = torch.compile(self.rollout_step, dynamic=False)
-        if jacobians:
-            self._compiled_jacobians = torch.compile(self.horizon_jacobians, dynamic=False, mode=jacobian_mode)
-
-    def check_compiled(self, name, compiled_function, args, reference_result):
-        #Once per compiled function: runs it (this is where it actually compiles) and compares it to the uncompiled
-        #result. If compiling fails (e.g. no working C++ compiler on the node), it's turned off and the run goes on
-        #uncompiled.
-        self._compile_checked[name] = True
-        try:
-            compiled_result = compiled_function(*args)
-        except Exception as error:
-            print(f"compiling {name} failed ({type(error).__name__}: {str(error).splitlines()[0]}) - running it uncompiled")
-            self.disable_compiled(name)
-            return False
-        if not matches_reference(f"compiled {name}", compiled_result, reference_result):
-            self.disable_compiled(name)
-            return False
-        return True
-
-    def disable_compiled(self, name):
-        if name == "step":
-            self._compiled_step = None
-        else:
-            self._compiled_jacobians = None
-
-    def enable_cuda_graphs(self, jacobians=True, rollout=False, compile_rollout=False):
-        #Runs the horizon Jacobians and/or the whole nominal rollout as CUDA graphs (GPU only). On the GPU each of the
-        #thousands of small operations costs ~20 us to launch from Python, far more than its GPU work. A CUDA graph
-        #records every kernel once (on the first call for a horizon length) and then replays them all as a single
-        #launch, with the new inputs copied into the recorded ones. The first call is checked against the normal
-        #version, and the graph is turned off if recording fails or the results differ.
-        #compile_rollout=True: the rollout step is compiled for the GPU first (forward only: fewer, fused kernels per
-        #step), and the compiled steps are what gets recorded. If that fails, the plain rollout is recorded instead.
+    def enable_cuda_graphs(self, compile_step=True):
+        #Runs the MPC's whole model work for one update (rollout_linearize_rates_packed) as a CUDA graph (GPU only). On
+        #the GPU each of the thousands of small operations costs ~20 us to launch from Python, far more than its GPU
+        #work. A CUDA graph records every kernel once (on the first call for a horizon length) and then replays them all
+        #as a single launch, with the new inputs copied into the recorded ones. The first call is checked against the
+        #normal version, and the graph is turned off if recording fails or the results differ.
+        #compile_step=True: the rollout step is compiled for the GPU first (torch.compile: fewer, fused kernels per step),
+        #and the compiled steps are what gets recorded. If that fails, the plain version is recorded instead.
         if self.device.type != "cuda":
             print("CUDA graphs need the GPU - running normally")
             return
-        self._graph_names = {name for name, on in [("jacobians", jacobians), ("rollout", rollout)] if on}
-        if rollout and compile_rollout:
-            self._gpu_step = torch.compile(self.rollout_step, dynamic=False)
+        self._graph_names = {"rollout_linearize_rates"}
+        if compile_step:
             self._gpu_rates_step = torch.compile(self.rates_rollout_step, dynamic=False)
-            self._graph_names.update({"rollout_compiled", "rollout_linearize_rates_compiled"})
-        if rollout and jacobians:
-            self._graph_names.update({"rollout_linearize", "rollout_linearize_rates"})
-
-    def rollout_graph_on(self):
-        #Whether the rollout is running as a CUDA graph (compiled or not)
-        return bool({"rollout", "rollout_compiled"} & self._graph_names)
+            self._graph_names.add("rollout_linearize_rates_compiled")
 
     def run_graphed(self, name, function, tensors, constants, reference_function=None):
         #function(*tensors, *constants) through its CUDA graph; None if that graph is off (the caller runs it normally).
@@ -568,86 +521,18 @@ class Drone_Dynamics:
         return next_state, self.outputs(state, info["F_n"])
 
     def rollout(self, state_vector, input_sequence, MPC_dt_multiple, with_outputs=False):
-        #Nominal trajectory over the horizon (no gradients). This part is sequential, since each
-        #state depends on the one before it, but it's cheap (one forward pass per step).
-        #state_vector (19,), input_sequence (N, 4) -> nominal states (N + 1, 19), starting with state_vector
-        #with_outputs=True also returns the nominal outputs (N, 17) at the first N states, using each step's
-        #normal force, so every horizon step has fresh outputs even when its Jacobians are reused.
-        compiled_rollout = lambda state, inputs, M: self.rollout_plain(state, inputs, M, step=self._gpu_step)
-        for name, function in [("rollout_compiled", compiled_rollout), ("rollout", self.rollout_plain)]:
-            graphed = self.run_graphed(name, function, (state_vector, input_sequence), (MPC_dt_multiple,),
-                                       reference_function=self.rollout_plain)
-            if graphed is not None:
-                return graphed if with_outputs else graphed[0]
-
-        nominal_outputs = []
-        with torch.no_grad():
-            nominal_states = [state_vector]
-            for rotor_speeds in input_sequence:
-                state, rotor_speeds = nominal_states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0)
-                if self._compiled_step is None:
-                    next_state, output = self.rollout_step(state, rotor_speeds, MPC_dt_multiple)
-                elif not self._compile_checked["step"]:
-                    #The uncompiled call goes first: it fills the model's edge cache, so the compiled version is
-                    #traced with the cache already full (otherwise it compiles twice)
-                    next_state, output = self.rollout_step(state, rotor_speeds, MPC_dt_multiple)
-                    self.check_compiled("step", self._compiled_step, (state, rotor_speeds, MPC_dt_multiple),
-                                        (next_state, output))
-                else:
-                    next_state, output = self._compiled_step(state, rotor_speeds, MPC_dt_multiple)
-                nominal_outputs.append(output[0])
-                nominal_states.append(next_state[0])
-        if with_outputs:
-            return torch.stack(nominal_states), torch.stack(nominal_outputs)
-        return torch.stack(nominal_states)
-
-    def rollout_plain(self, state_vector, input_sequence, MPC_dt_multiple, step=None):
-        #The rollout as written: nominal states (N + 1, 19) and outputs (N, 17). What the rollout's CUDA graph records,
-        #with step = the compiled GPU step when compile_rollout is on.
-        step = step or self.rollout_step
+        #Nominal trajectory under a sequence of rotor speeds (no gradients): state_vector (19,), input_sequence (N, 4)
+        #-> nominal states (N + 1, 19), starting with state_vector, and with with_outputs=True the outputs (N, 17) at the
+        #first N states
         with torch.no_grad():
             states, outputs = [state_vector], []
             for rotor_speeds in input_sequence:
-                next_state, output = step(states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0), MPC_dt_multiple)
+                next_state, output = self.rollout_step(states[-1].unsqueeze(0), rotor_speeds.unsqueeze(0), MPC_dt_multiple)
                 states.append(next_state[0])
                 outputs.append(output[0])
-        return torch.stack(states), torch.stack(outputs)
-
-
-    def rollout_and_linearize(self, state_vector, input_sequence, MPC_dt_multiple, while_waiting=None):
-        #The rollout (with outputs) and linearize_horizon (with the final outputs) as ONE CUDA graph, with everything
-        #copied to the CPU in one transfer: one replay instead of two, no wait between them, and one copy instead of
-        #one per array. Only once both separate graphs are recorded and checked (so the first MPC update goes the
-        #normal way); the merged graph is then checked against running the same thing normally on its first call.
-        #Returns numpy arrays: nominal states (N+1, 19), outputs (N+1, 17, the last one the final state's, without
-        #normal force), A, B, C, D (C has N+1 entries); None when it isn't available (the caller does it separately).
-        #while_waiting: called after the graph is launched and before its results are copied, so CPU work (the
-        #friction estimator) runs while the GPU works
-        recorded = {key[0] for key in self._graphs}
-        if ("rollout_linearize" not in self._graph_names or "jacobians" not in recorded
-                or not {"rollout", "rollout_compiled"} & recorded & self._graph_names):
-            return None
-        packed = self.run_graphed("rollout_linearize", self.rollout_linearize_packed, (state_vector, input_sequence),
-                                  (MPC_dt_multiple,))
-        if packed is None:
-            return None
-        if while_waiting is not None:
-            while_waiting()
-        flat = packed[0].cpu().numpy()
-        shapes = self._packed_shapes[len(input_sequence)]
-        sizes = [int(np.prod(shape)) for shape in shapes]
-        return [part.reshape(shape) for part, shape in zip(np.split(flat, np.cumsum(sizes)[:-1]), shapes)]
-
-    def rollout_linearize_packed(self, state_vector, input_sequence, MPC_dt_multiple):
-        #What rollout_and_linearize records: the rollout and the Jacobians the same way the separate calls do them,
-        #packed into one flat tensor (the parts' shapes kept in self._packed_shapes, by horizon length)
-        step = self._gpu_step if "rollout_compiled" in self._graph_names else None
-        states, outputs = self.rollout_plain(state_vector, input_sequence, MPC_dt_multiple, step=step)
-        A, B, C, D, _, jacobian_outputs = self.jacobian_function(MPC_dt_multiple)(states, input_sequence,
-                                                                                   MPC_dt_multiple, True)
-        parts = (states, torch.cat([outputs, jacobian_outputs[-1:]]), A, B, C, D)
-        self._packed_shapes[len(input_sequence)] = [tuple(part.shape) for part in parts]
-        return (torch.cat([part.reshape(-1) for part in parts]),)
+        if with_outputs:
+            return torch.stack(states), torch.stack(outputs)
+        return torch.stack(states)
 
     def rates_rollout_step(self, state, command, speed_squared, MPC_dt_multiple):
         #One rollout step with thrust + body rate commands: the inner loop turns the command and the state's rates into
@@ -695,8 +580,10 @@ class Drone_Dynamics:
         #Everything the MPC needs for one update with thrust + body rate commands, as numpy arrays: nominal states
         #(N+1, 19), outputs (N+1, 17), A, B, C, D (linearized at the effective rotor speeds), effective speeds (N, 4),
         #rotor speed commands (N, 4), the rotor commands' derivatives with respect to the error state (N, 4, 18)
-        #and the command (N, 4), and the rotor commands before the rotor limits (N, 4, what the MPC keeps in them). On the GPU as one CUDA graph (compiled step first, then the plain one), each checked
-        #on its first call; otherwise run normally. while_waiting: as in rollout_and_linearize.
+        #and the command (N, 4), and the rotor commands before the rotor limits (N, 4, what the MPC keeps in them).
+        #On the GPU as one CUDA graph (compiled step first, then the plain one), each checked on its first call;
+        #otherwise run normally. while_waiting: called after the graph is launched and before its results are copied,
+        #so CPU work (the friction estimator) runs while the GPU works.
         arguments = (state_vector, commands, speed_squared)
         if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:
             states, _, effective, _ = self.rollout_rates(*arguments, MPC_dt_multiple)
@@ -733,26 +620,13 @@ class Drone_Dynamics:
         return self.horizon_jacobians
 
     def linearize_horizon(self, nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs=False):
-        #Linearizes the dynamics about every step of the horizon at once (compiled if enable_compile was called).
-        #The compiled results are copied out, since CUDA graphs reuse their output memory on the next call.
+        #Linearizes the dynamics about every step of the horizon at once (for the analysis scripts; the MPC's own
+        #linearization is inside rollout_and_linearize_rates). The analytic version only covers one model step per MPC
+        #step; its first call is checked against the full autograd version, and it's turned off if they differ.
         arguments = (nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs)
-        #The analytic version only covers one model step per MPC step. Its first call is checked against the full
-        #autograd version, and it's turned off if they differ.
         if self.analytic_jacobians and MPC_dt_multiple == 1 and not self._analytic_checked:
             self.check_analytic(arguments)
-        jacobians = self.jacobian_function(MPC_dt_multiple)
-        graphed = self.run_graphed("jacobians", jacobians, (nominal_states, input_sequence),
-                                   (MPC_dt_multiple, with_final_outputs))
-        if graphed is not None:
-            return graphed
-        if self._compiled_jacobians is None:
-            return jacobians(*arguments)
-        if not self._compile_checked["jacobians"]:
-            #The uncompiled call goes first, for the same reason as in rollout
-            reference = self.horizon_jacobians(*arguments)
-            self.check_compiled("jacobians", self._compiled_jacobians, arguments, reference)
-            return reference
-        return tuple(t.clone() for t in self._compiled_jacobians(*arguments))
+        return self.jacobian_function(MPC_dt_multiple)(*arguments)
 
     def horizon_jacobians(self, nominal_states, input_sequence, MPC_dt_multiple, with_final_outputs=False):
         #Linearizes the dynamics about EVERY step of the horizon at once.
@@ -761,7 +635,7 @@ class Drone_Dynamics:
         #the nominal next states (N, 19), and the nominal outputs (N, 17).
         #with_final_outputs=True: nominal_states also has the horizon's final state (N+1, 19). Its output rows come
         #back as one more entry of C and of the nominal outputs (N+1), with no normal force (there's no input there),
-        #the same as linearize_outputs gives, but in the same batch instead of a separate call.
+        #in the same batch.
         if with_final_outputs:
             input_sequence = torch.cat([input_sequence, input_sequence[-1:]])
         N = nominal_states.shape[0]
@@ -934,22 +808,3 @@ class Drone_Dynamics:
         C[:, 13:17, 0:3] = n
         C[:, 13:17, 6:9] = torch.linalg.cross(rotor_points, n.expand(B, 4, 3), dim=-1)
         return C
-
-    def linearize(self, state_vector, rotor_speeds, MPC_dt_multiple):
-        #Linearizes about ONE state and input (a horizon of 1). Kept for scripts that do it step by step.
-        A, B, C, D, x_next_nom, nominal_output = self.linearize_horizon(state_vector.unsqueeze(0), rotor_speeds.unsqueeze(0), MPC_dt_multiple)
-        return A[0], B[0], C[0], D[0], x_next_nom[0], nominal_output[0]
-
-    def linearize_outputs(self, state_vector):
-        #Output rows only (no dynamics), for the final state of the horizon. No GNN involved.
-        #state_vector (19,) -> C (17, 18), nominal output (17,)
-        state_batch = state_vector.unsqueeze(0)
-        no_force = torch.zeros(1, device=self.device)
-        with torch.no_grad():
-            nominal_output = self.outputs(state_batch, no_force)
-
-        def h(dx):
-            return (self.outputs(self.perturb(state_batch, dx.unsqueeze(0)), no_force) - nominal_output)[0]
-
-        C = torch.autograd.functional.jacobian(h, torch.zeros(18, device=self.device), vectorize=True)
-        return C, nominal_output[0]

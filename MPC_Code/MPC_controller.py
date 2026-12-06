@@ -1,119 +1,74 @@
-#The MPC controller: its weights and limits, and the QP that picks the rotor speeds.
-#mpc_control builds the QP one horizon step at a time (easier to read);
-#mpc_control_batched builds the exact same QP from stacked matrices (much faster), and solves it with Gurobi or HPIPM.
+#The MPC controller: its weights and limits, and the QP that picks the thrust + body rate commands.
+#
+#The QP's inputs are [collective thrust (N), p, q, r (body rates, rad/s)], which the inner loop (inner_loop.py) turns
+#into rotor speed commands. mpc_control_batched writes the QP for the whole horizon as rows on each step's variables and
+#solves it with HPIPM (the QP solver inside acados, a Riccati-based solver made for MPC).
+#
+#Everything in this file is tuned and shouldn't need changing between runs; the run file holds the experiment settings.
 
 import numpy as np
-import scipy.sparse as sp
 from scipy.linalg import solve_discrete_are
 from scipy.special import expit
 from ctypes import CDLL, byref, c_char_p, c_double, c_int, c_size_t, c_void_p, cast, create_string_buffer
 try:
-    #HPIPM, the QP solver inside acados (QP_SOLVER = "hpipm"); its libraries load when it's first used
+    #HPIPM's Python wrapper; its libraries load when it's first used
     from hpipm_python import hpipm_ocp_qp_dim, hpipm_ocp_qp, hpipm_ocp_qp_sol
 except ImportError:
     hpipm_ocp_qp_dim = None
 
-from utilities import quat_error_map, to_np, calculate_contact_gate, timer, quat_to_rot_matrix_np
+from utilities import to_np, timer, quat_to_rot_matrix_np
 
 
-MOTOR_MIN = 0.0 #Rad/s
-MOTOR_MAX = 1000.0 #Rad/s
-#Limits and tolerances on how fast the commands change are per SECOND, so they hold for any MPC timestep;
-#motor_change_limit(dt) and input_change_weight(dt) turn them into per-step values.
-MOTOR_RATE_LIM = 10000.0 #Rad/s per second the commands may change (100 rad/s per 10 ms step)
+#State: [position(3), velocity(3), quaternion(4), angular_velocity(3), velocity_km1(3), angular_velocity_km1(3)]
+STATE_SIZE = 19
+#Input: [thrust, p, q, r]
+INPUT_SIZE = 4
 
-CONTACT_MAX_DIST = 0.005 # meters
-ROTOR_MIN_DIST = 0.05 # meters
 
-ROLL_LIM = np.pi / 4 # radians, 45 degrees
-PITCH_LIM = np.pi / 4 # radians, 45 degrees
+#---------------------------------- Limits ----------------------------------------
 
-POSITION_WEIGHT        = 1 / 0.02**2   # 2 cm
-VELOCITY_WEIGHT        = 1 / 0.1**2    # 0.1 m/s
-#Rod orientation, split along the wall's axes: yaw = the rod tilting sideways (along the wall), pitch = tilting
-#up or down the wall. They're separate because pitch has to stay free (the rod is mounted ~8 deg tip-up, and the
-#approach and the push both need body pitch), while yaw only swings the pad around on the wall.
-ROD_YAW_WEIGHT         = 1 / 0.05**2    # 0.1 rad (~6 deg) sideways off the wall normal
-ROD_PITCH_WEIGHT       = 1 / 0.1**2    # 0.1 rad (~6 deg) up or down off the wall normal
-ANG_VEL_WEIGHT         = 1 / 0.5**2    # 0.5 rad/s
-NORMAL_FORCE_WEIGHT    = 1 / 0.15**2   # 0.15 N (0.3 N let the force sag to ~0.45 N while stuck in the vertical slide)
-#Input cost: the rotors' thrust and roll, pitch and yaw moments away from hover, each axis with its own tolerance.
-#Each axis's tolerance is set so it matches the old per-rotor cost (1/INPUT_TOLERANCE^2 per rotor): INPUT_TOLERANCE
-#on each rotor, in the pattern that moves one axis, costs about what it did before. YAW_INPUT_FACTOR scales the yaw tolerance:
-#yaw only gets the small k_m/k_f lever, so at 1 a useful yaw moment costs far more than a roll or pitch moment.
-INPUT_TOLERANCE        = 100.0         # rad/s per rotor from hover
-YAW_INPUT_FACTOR       = 3.0           # 3 makes a yaw moment 3x as large cost the same
-INPUT_RATE_TOLERANCE   = 2000.0        # rad/s per second of command change (20 rad/s per 10 ms step)
+MOTOR_MIN = 0.0                 # rad/s
+MOTOR_MAX = 1000.0              # rad/s
+CONTACT_MAX_DIST = 0.005        # m, pad from the wall while in contact (soft)
+ROTOR_MIN_DIST = 0.05           # m, rotors from the wall (hard)
+ROLL_LIM = np.pi / 4            # rad
+PITCH_LIM = np.pi / 4           # rad
 
-#Proximal term: penalizes du, the change from the nominal (shifted) plan, not the input itself. It adds curvature in
-#input directions the other costs barely see (stuck contact, where the stiff force rows dominate everything else),
-#without pulling the inputs toward hover; it costs nothing once a plan stops changing. 0 turns it off.
-PROXIMAL_WEIGHT        = 1 / 20**2     # 20 rad/s away from the nominal plan
+#Motor lag: each rotor's thrust follows its command through a first-order lag with this time constant (as in MuJoCo;
+#the run file gives the simulator this value). 0 turns the lag off.
+MOTOR_TAU = 0.025               # s
 
-#Pre-stabilized prediction (batched builder with Gurobi only; HPIPM doesn't need it): the QP chooses v with
-#du_k = K_k dx_k + v_k, where K_k are LQR gains for the horizon's linearizations. Predictions then run on
-#A_k + B_k K_k instead of A_k, so an unstable mode in the linearization (contact chatter) can't compound over the
-#horizon. Same feasible plans, same optimum; only the solver's coordinates change. False gives the original formulation exactly.
-PRESTABILIZE = True
+
+#---------------------------------- Tracking costs ----------------------------------------
+#Each weight is 1 / tolerance^2
+
+POSITION_WEIGHT  = 1 / 0.02**2  # 2 cm
+VELOCITY_WEIGHT  = 1 / 0.1**2   # 0.1 m/s
+#Rod orientation, split along the wall's axes: yaw = the rod tilting sideways (along the wall), pitch = tilting up or
+#down the wall. Separate because pitch has to stay free (the rod is mounted ~8 deg tip-up, and the approach and the push
+#both need body pitch), while yaw only swings the pad around on the wall.
+ROD_YAW_WEIGHT   = 1 / 0.05**2  # rad sideways off the wall normal
+ROD_PITCH_WEIGHT = 1 / 0.1**2   # rad up or down off the wall normal
+ANG_VEL_WEIGHT   = 1 / 0.5**2   # 0.5 rad/s
+#Normal force: 0.3 N. Tighter (0.15 N) held the force better in the old rotor-speed controller, but with thrust + rate
+#commands 0.3 N is better: vertical 1234 went 2.8 -> 1.5 mm, 0.15 -> 0.10 N, and the MPC can give up some force when
+#yaw runs out in a sideways slide.
+NORMAL_FORCE_WEIGHT = 1 / 0.3**2
+
+#Contact gate: the costs and constraints that apply in contact are weighted by a sigmoid of the planned pad distance,
+#centered CONTACT_GATE_MARGIN outside the pad's contact spheres (so it's ~1 when touching), CONTACT_GATE_TAU wide
+CONTACT_GATE_MARGIN = 0.002     # m
+CONTACT_GATE_TAU = 0.0005       # m
 
 #Terminal cost: an LQR cost-to-go on the error at the end of the horizon, standing in for everything after step N,
 #so a short horizon still sees where its last state is heading. P solves the discrete algebraic Riccati equation for
-#the last step's linearization (A_{N-1}, B_{N-1}) with the same weights as the pre-stabilizing gains: it's the cost of
-#steering the terminal error to zero with LQR from there. See terminal_error for what the error is. 0 turns it off.
+#the last step's linearization with the inner loop's feedback in it (see terminal_cost_factor and terminal_error).
+#0 turns it off.
 TERMINAL_WEIGHT = 1.0
 
-#L1 (exact penalty) slacks: cost = weight * violation. Above a threshold weight the constraint holds exactly whenever
-#it can, so these only need to be "big enough": 100 / tolerance makes one tolerance of violation cost as much as
-#100 steps of being one tolerance off in a tracking cost. Contact distance is kept weak on purpose: enforced
-#exactly, it makes the MPC tilt the pad so the closest node satisfies it (it limits the closest node, not the center).
-#The rotor distance and the roll and pitch limits are hard constraints (no slack).
-SLACK_WEIGHT_CONTACT_DISTANCE = 1 / 0.1      # per m too far off the wall (weak on purpose)
-SLACK_WEIGHT_APPROACH = 100 / 0.02           # per m/s over the approach speed limit
 
-#Approach speed limit: the pad's speed into the wall must stay under gap / APPROACH_TIME + TOUCH_SPEED,
-#so it slows down as it closes in and touches at about TOUCH_SPEED. Far from the wall the limit is loose.
-#It applies only at steps where the planned pad isn't touching (contact gate < 0.5, from the pad distance, not the
-#contact flag): once touching, the wall stops the motion and the force cost takes over.
-APPROACH_TIME = 0.2             # s, about the time to close the remaining gap at the allowed speed
-TOUCH_SPEED   = 0.02            # m/s, allowed speed into the wall at contact
-
-INPUT_TRUST_REGION = 100.0 # Rad/s per control step
-
-#Breaking the pad loose: in contact, where the pad should move in-plane faster than the plan has it moving,
-#the force the drone delivers AT THE PAD along that direction is pushed toward PUSH_MARGIN * mu * F_n
-#(mu is the model's learned value). The push fades out as the planned speed reaches the wanted speed.
-#"At the pad" means the sideways force comes with the torque that keeps the body from swinging around the pad,
-#so the push and the rod orientation cost ask for the same thing instead of fighting (see stuck_push_rows).
-PUSH_WEIGHT     = 1 / 0.1**2    # 0.1 N, for both the push force and the swing (as a force at the pad)
-PUSH_MARGIN     = 2.0           # over the friction limit; the learned mu (~0.33) is below MuJoCo's 0.4, and the push is one
-                                # cost among several, so the drone delivers less than the target
-SLIDE_MIN_SPEED = 0.01          # m/s, wanted in-plane speed above this counts as a slide
-#Which normal force sizes the push target: False = the plan's (nominal) normal force; True = the larger of that and
-#the reference's. With the plan's, a sagging normal force shrinks the push with it: stuck in the vertical slide, the
-#plan let F_n drift from 1.0 to ~0.45 N and the push target followed, so the pad stayed stuck and fell behind
-PUSH_FORCE_FROM_REFERENCE = True
-
-#Pulling the pad off: where the reference releases (no contact, moving away from the wall) but the plan still has
-#the pad touching, the force the drone applies away from the wall is pushed toward PULL_OFF_FORCE (weighted like the
-#push). Only during a release: pulling off during the approach would delay the first touch. Linearized about a touching
-#pad, the model can't predict leaving (easing off just lowers the contact force), so without this the pad can sit on
-#the wall pressing lightly after a release. It fades out with the contact gate once the plan has the pad off the wall.
-PULL_OFF_FORCE  = 0.2           # N, away from the wall
-CATCH_UP_TIME   = 0.5          # s, the wanted speed includes closing the in-plane position error over this time
-
-
-
-#Motor lag: each rotor's thrust follows its command through a first-order lag with this time constant (as in MuJoCo).
-#The QP's decisions are the commands; the model takes the effective (lagged) rotor speed over each step, which is a
-#weighted sum of the current command and the earlier ones. mpc_control writes that sum out (motor_map); the batched
-#builder keeps the lag as a recursion with its own QP variables (motor_lag_rows), which is the same math but keeps the
-#QP sparse. Keep it equal to the simulator's motor_tau (the run file passes this value to the simulator). 0 turns the lag off.
-MOTOR_TAU = 0.025 # s
-
-
-#Thrust + body rate commands (mpc_control_batched with rotor_commands; the run file's CONTROL_INPUT = "rates"):
-#the QP's inputs are [collective thrust (N), p, q, r (rad/s, body)], and the inner loop (inner_loop.py) turns them into
-#rotor speed commands. Tolerances and limits per input, in the order [thrust, p, q, r]:
+#---------------------------------- Commands ----------------------------------------
+#Tolerances and limits per input, in the order [thrust, p, q, r]:
 #   COMMAND_TOLERANCE: input cost, thrust from hover and rates from 0
 #   COMMAND_CHANGE_TOLERANCE, COMMAND_CHANGE_LIMIT: per second (cost, hard limit)
 #   COMMAND_TRUST_REGION: per MPC step away from the nominal plan
@@ -127,40 +82,57 @@ COMMAND_TRUST_REGION     = np.array([5.0, 2.0, 2.0, 2.0])
 RATE_LIMIT               = 6.0
 SLACK_WEIGHT_ROTOR       = 100.0
 
-
-#Per-step versions of the per-second rate settings, for an MPC step of dt seconds
-def motor_change_limit(dt):
-    return MOTOR_RATE_LIM * dt
-
-def input_change_weight(dt):
-    return 1 / (INPUT_RATE_TOLERANCE * dt) ** 2
+#Proximal term: penalizes du, the change from the nominal (shifted) plan, not the input itself, with a tolerance of
+#PROXIMAL_FRACTION of the trust region. It adds curvature in input directions the other costs barely see (stuck
+#contact, where the stiff force rows dominate everything else), without pulling the inputs anywhere; it costs nothing
+#once a plan stops changing. 0 turns it off.
+PROXIMAL_FRACTION = 0.2
 
 
-#Sets the state and input sizes for the MPC controller
-STATE_SIZE = 19 #State: [position(3), velocity(3), quaternion(4), angular_velocity(3), velocity_km1(3), angular_velocity_km1(3)]
-INPUT_SIZE = 4 #Input: [Rotor1rpm, Rotor2rpm, Rotor3rpm, Rotor4rpm]
+#---------------------------------- Soft constraints ----------------------------------------
+#L1 (exact penalty) slacks: cost = weight * violation. Above a threshold weight the constraint holds exactly whenever
+#it can, so these only need to be "big enough": 100 / tolerance makes one tolerance of violation cost as much as
+#100 steps of being one tolerance off in a tracking cost. Contact distance is kept weak on purpose: enforced
+#exactly, it makes the MPC tilt the pad so the closest node satisfies it (it limits the closest node, not the center).
+SLACK_WEIGHT_CONTACT_DISTANCE = 1 / 0.1      # per m too far off the wall (weak on purpose)
+SLACK_WEIGHT_APPROACH = 100 / 0.02           # per m/s over the approach speed limit
+
+#Approach speed limit: the pad's speed into the wall must stay under gap / APPROACH_TIME + TOUCH_SPEED,
+#so it slows down as it closes in and touches at about TOUCH_SPEED. Far from the wall the limit is loose.
+#It applies only at steps where the planned pad isn't touching (contact gate < 0.5, from the pad distance, not the
+#contact flag): once touching, the wall stops the motion and the force cost takes over.
+APPROACH_TIME = 0.2             # s, about the time to close the remaining gap at the allowed speed
+TOUCH_SPEED   = 0.02            # m/s, allowed speed into the wall at contact
 
 
-#Gurobi is only loaded when it's used (QP_SOLVER = "gurobi", or mpc_control), so HPIPM-only runs don't need
-#gurobipy or a license
-gp = GRB = gurobi_env = None
+#---------------------------------- Push and pull-off ----------------------------------------
+#Breaking the pad loose: in contact, where the pad should move in-plane faster than the plan has it moving,
+#the force the drone delivers AT THE PAD along that direction is pushed toward PUSH_MARGIN * mu * F_n
+#(mu is the friction the MPC plans with). The push fades out as the planned speed reaches the wanted speed.
+#"At the pad" means the sideways force comes with the torque that keeps the body from swinging around the pad,
+#so the push and the rod orientation cost ask for the same thing instead of fighting (see stuck_push_arrays).
+PUSH_WEIGHT     = 1 / 0.1**2    # 0.1 N, for both the push force and the swing (as a force at the pad)
+PUSH_MARGIN     = 2.0           # over the friction limit: the push is one cost among several, so the drone delivers
+                                # less than the target
+SLIDE_MIN_SPEED = 0.01          # m/s, wanted in-plane speed above this counts as a slide
+#The push is sized from the larger of the plan's and the reference's normal force: from the plan's alone, a sagging
+#normal force shrank the push with it (stuck in the vertical slide, F_n drifted from 1.0 to ~0.45 N and the pad stayed
+#stuck and fell behind)
+PUSH_FORCE_FROM_REFERENCE = True
+CATCH_UP_TIME   = 0.5           # s, the wanted speed includes closing the in-plane position error over this time
 
-def load_gurobi():
-    global gp, GRB, gurobi_env
-    if gurobi_env is None:
-        import gurobipy
-        gp, GRB = gurobipy, gurobipy.GRB
-        #The QP is small, so extra Gurobi threads don't help it
-        gurobi_env = gp.Env(empty=True)
-        gurobi_env.setParam("OutputFlag", 0)
-        gurobi_env.setParam("Threads", 2)
-        gurobi_env.start()
+#Pulling the pad off: where the reference releases (no contact, moving away from the wall) but the plan still has
+#the pad touching, the force the drone applies away from the wall is pushed toward PULL_OFF_FORCE (weighted like the
+#push). Only during a release: pulling off during the approach would delay the first touch. Linearized about a touching
+#pad, the model can't predict leaving (easing off just lowers the contact force), so without this the pad can sit on
+#the wall pressing lightly after a release. It fades out with the contact gate once the plan has the pad off the wall.
+PULL_OFF_FORCE  = 0.2           # N, away from the wall
 
 
 #Timing of the last mpc_control_batched call (s), for the run file to record:
 #   qp_rows:  writing the costs and constraints (everything before the solver)
-#   qp_setup: handing them to the solver (HPIPM: passing the numbers in; Gurobi: building its model)
-#   qp_solve: the solver itself (qp_iterations: its iterations; HPIPM only)
+#   qp_setup: handing them to HPIPM
+#   qp_solve: the solver itself (qp_iterations: its iterations)
 #   qp_total: the whole call, including the checks before and the outputs after
 last_timing = {}
 
@@ -186,22 +158,6 @@ def log_event(event, details=""):
     print(f"  [{event}] {details}")
     if _event_log is not None:
         _event_log.write(f"{_log_step[0]},{_log_step[1]:.2f},{event},{details}\n")
-
-
-def value_range(values):
-    #"min..max" of the nonzero magnitudes
-    values = np.abs(np.asarray(values, dtype=float))
-    values = values[values > 0]
-    return f"{values.min():.1e}..{values.max():.1e}" if len(values) else "none"
-
-def coefficient_ranges(mpc):
-    #Ranges of the QP's constraint matrix, quadratic objective, right-hand sides, and finite bounds
-    objective = mpc.getObjective()
-    quadratic = [objective.getCoeff(i) for i in range(objective.size())]
-    bounds = np.concatenate([mpc.getAttr("LB", mpc.getVars()), mpc.getAttr("UB", mpc.getVars())])
-    bounds = bounds[np.abs(bounds) < GRB.INFINITY]
-    return (f"matrix {value_range(mpc.getA().data)} | quadratic objective {value_range(quadratic)} | "
-            f"rhs {value_range(mpc.getAttr('RHS', mpc.getConstrs()))} | bounds {value_range(bounds)}")
 
 
 def log_solution(slack_maxes, first_rotor_commands, first_du, trust_region):
@@ -238,28 +194,6 @@ def motor_step(speed_squared, command, dt):
     return effective, (1.0 - end) * command_squared + end * speed_squared
 
 
-def motor_map(commands, speed_squared, dt):
-    #Effective rotor speeds over a horizon of commands (N, 4), from the motors' squared speeds now (4,),
-    #and the matrix M (N*4, N*4) with d(effective) = M d(command), linearized about these commands.
-    #M is lower triangular: a step's speed depends on its own command and the earlier ones, less the older they are.
-    commands = np.asarray(commands, dtype=float)
-    N, nu = commands.shape
-    end, average = motor_lag_factors(dt)
-
-    effective = np.zeros((N, nu))
-    for k in range(N):
-        effective[k], speed_squared = motor_step(speed_squared, commands[k], dt)
-
-    #Weight of command j's square in step k's effective squared speed (j <= k), then the chain rule through the squares
-    k, j = np.tril_indices(N)
-    weight = np.where(k == j, 1.0 - average, average * (1.0 - end) * end ** np.maximum(k - j - 1, 0))
-    values = weight[:, None] * commands[j] / np.maximum(effective[k], 1.0)
-    rotors = np.arange(nu)
-    matrix = sp.csr_matrix((values.ravel(), ((k[:, None] * nu + rotors).ravel(), (j[:, None] * nu + rotors).ravel())),
-                           shape=(N * nu, N * nu))
-    return effective, drop_small(matrix)
-
-
 def motor_effective_speeds(commands, speed_squared, dt):
     #The effective rotor speeds over a horizon of commands (N, 4), from the squared speeds now (4,): motor_step over
     #the whole horizon at once, with s_k = end^k s_0 + (1 - end) sum_{j<k} end^(k-1-j) u_j^2
@@ -277,7 +211,7 @@ def motor_lag_rows(commands, speed_squared, dt, scale):
     #z_k is the deviation of the lag state (the squared speed at the start of step k), divided by scale (4,) so it's
     #in rad/s like the commands and the QP coefficients stay near 1:
     #   z_0 = 0,   z_{k+1} = end z_k + z_from_u_k du_k,   d_omega_k = omega_from_u_k du_k + omega_from_z_k z_k
-    #Unrolled, this is exactly motor_map's matrix, but each step only involves its own du_k and z_k.
+    #Each step only involves its own du_k and z_k, which keeps the QP's stages separate.
     #Returns the effective speeds (N, 4) and the per-step, per-rotor coefficients (each (N, 4)).
     commands = np.asarray(commands, dtype=float)
     end, average = motor_lag_factors(dt)
@@ -294,7 +228,7 @@ def motor_lag_rows(commands, speed_squared, dt, scale):
 
 #Zeroes Jacobian entries that are float32 round-off: anything under JACOBIAN_ZERO times the largest entry in its row.
 #The autograd Jacobians come out of float32 math, so entries around 1e-11 to 1e-13 are noise, but they stretch the
-#QP's coefficient range across ~17 orders of magnitude, which is what Gurobi's numerical trouble comes from.
+#QP's coefficient range across ~17 orders of magnitude, which the solver's tolerances can't resolve.
 #Also zeroes anything under JACOBIAN_FLOOR outright: rows that should be exactly zero come out of autograd as pure
 #round-off, and a row-relative test keeps those (the noise is its own row maximum). Nothing physical in these
 #units is that small (the smallest real entries, position vs rotor speed over one step, are ~1e-6).
@@ -320,20 +254,6 @@ def snap_gate(values):
     return np.where(values < GATE_SNAP, 0.0, np.where(values > 1.0 - GATE_SNAP, 1.0, values))
 
 
-#Drops entries smaller than JACOBIAN_ZERO times the largest entry in their row, from a sparse matrix built from
-#products of the Jacobians (the projections and weightings can leave round-off behind)
-def drop_small(matrix):
-    matrix = sp.csr_matrix(matrix, dtype=float)
-    if matrix.nnz == 0:
-        return matrix
-    row_max = abs(matrix).max(axis=1).toarray().ravel()
-    rows = np.repeat(np.arange(matrix.shape[0]), np.diff(matrix.indptr))
-    small = (np.abs(matrix.data) < JACOBIAN_ZERO * row_max[rows]) | (np.abs(matrix.data) < JACOBIAN_FLOOR)
-    matrix.data[small] = 0.0
-    matrix.eliminate_zeros()
-    return matrix
-
-
 #How unstable the linearized dynamics are over the horizon: the largest |eigenvalue| of any A_k (above 1 means a
 #mode that grows every step), and how much the product A_{N-1} ... A_0 can amplify a deviation across the whole
 #horizon (its largest singular value). A large horizon gain makes the QP badly conditioned whatever its scaling.
@@ -345,32 +265,13 @@ def horizon_growth(A, label="A"):
     return f"{label} eig max {radius:.3f} | horizon gain {np.linalg.norm(product, 2):.1e}"
 
 
-#Gains for the pre-stabilized prediction: one K_k per horizon step, from the finite-horizon LQR (backward Riccati)
-#recursion on the horizon's own linearizations, so each step is stabilized for the A_k it actually has (one gain
-#from A_0 can destabilize later steps when contact changes along the horizon). The state weights are the tracking
-#tolerances (history states get a token weight); the input weight is the input change weight, so the gains stay
-#moderate. 50 small 4x4 solves, a few ms. An unstable mode the inputs can't reach stays in the closed-loop
-#growth that the numeric_trouble log line reports.
-def riccati_weights(nu, dt, input_weights=None):
-    #input_weights: per-input weights for the inputs' changes (default: the rotor commands')
+#State and input weights for the terminal cost's Riccati equation: the tracking tolerances on the state (history states
+#get a token weight), and the commands' change weights on the input
+def riccati_weights(input_weights):
     state_weights = np.concatenate([np.full(3, POSITION_WEIGHT), np.full(3, VELOCITY_WEIGHT),
                                     np.full(3, ROD_PITCH_WEIGHT), np.full(3, ANG_VEL_WEIGHT),
                                     np.full(6, 1e-6)])
-    if input_weights is None:
-        input_weights = np.full(nu, input_change_weight(dt))
     return np.diag(state_weights), np.diag(input_weights)
-
-
-def prestabilizing_gains(A, B, dt):
-    Q, R = riccati_weights(B[0].shape[1], dt)
-    P = Q.copy()
-    gains = [None] * len(A)
-    for k in reversed(range(len(A))):
-        K = -np.linalg.solve(R + B[k].T @ P @ B[k], B[k].T @ P @ A[k])
-        gains[k] = K
-        P = Q + A[k].T @ P @ (A[k] + B[k] @ K)
-        P = 0.5 * (P + P.T)
-    return gains
 
 
 #Terminal cost factor L, with L^T L = TERMINAL_WEIGHT * P, so the terminal cost is ||L e||^2 (keeps the objective's
@@ -399,8 +300,8 @@ def riccati_doubling(A, B, Q, R, iterations=60, tolerance=1e-10):
     return None
 
 
-def terminal_cost_factor(A_last, B_last, dt, input_weights=None):
-    Q, R = riccati_weights(B_last.shape[1], dt, input_weights)
+def terminal_cost_factor(A_last, B_last, input_weights):
+    Q, R = riccati_weights(input_weights)
     P = riccati_doubling(A_last, B_last, Q, R)
     if P is None:
         try:
@@ -438,52 +339,6 @@ def terminal_error(nominal_state, reference_trajectory, sigma, n, pad_offset, N)
     return S, c
 
 
-#Solves the QP once, with no retry. On numerical trouble (status 12), logs the model's coefficient ranges, which show
-#what makes it badly scaled; the caller then falls back to the shifted previous plan.
-def solve_qp(mpc, A, label="A"):
-    mpc.optimize()
-    if mpc.Status == GRB.NUMERIC:
-        log_event("numeric_trouble", coefficient_ranges(mpc) + " | " + horizon_growth(A, label))
-
-#Input cost rows, one 4-row block per step: (wrench(commands) - wrench(hover)) / tolerance, linearized about the
-#nominal commands. wrench = mixer @ thrusts, thrust = k_f * omega^2, so d(wrench) = mixer @ diag(2 k_f omega) d(omega).
-#mixer: (4, 4) rotor thrusts -> [thrust, roll, pitch, yaw moment] (model.thrust_mixer()).
-#Returns the matrices (one (4, 4) per step) and the nominal values (one (4,) per step).
-def input_wrench_rows(nominal_input, hover_input, params):
-    mixer, k_f = np.asarray(params["mixer"], dtype=float), params["k_f"]
-    #half the axis's wrench from INPUT_TOLERANCE on every rotor: that pattern then costs 4, like 4 rotors did before
-    tolerance = np.abs(mixer) @ (k_f * hover_input * INPUT_TOLERANCE)
-    tolerance[3] *= YAW_INPUT_FACTOR
-    scaled_mixer = mixer / tolerance[:, None]
-    matrices = [scaled_mixer * (2 * k_f * omega) for omega in nominal_input]
-    values = [scaled_mixer @ (k_f * (omega ** 2 - hover_input ** 2)) for omega in nominal_input]
-    return matrices, values
-
-
-#Makes an error variable equal to the expression and returns its square.
-#This keeps the objective's Q matrix diagonal, so Gurobi always sees a convex QP
-def squared_error(mpc, expression, size):
-    error = mpc.addMVar(size, lb=-GRB.INFINITY)
-    mpc.addConstr(error == expression)
-    return error @ error
-
-#Push along the wanted slide direction at the steps where the pad should move faster than the nominal plan has it.
-#Wanted in-plane velocity = reference velocity + in-plane position error / CATCH_UP_TIME, so a pad left behind
-#(or stuck after the reference stops) still gets pushed. Each step's weight is scaled by how far the planned speed
-#along that direction falls short of the wanted speed: 1 when stuck, 0 at the wanted speed (no on/off switching).
-#
-#Two rows per push step, both from the applied wrench (rotor thrust and moments + gravity; no contact or aero), so
-#they're linear in the deviations without the model:
-#   force:  direction . F - target,          F = T b3 + m g,  target = PUSH_MARGIN * mu * F_n
-#   swing:  axis . M_pad / lever,             M_pad = R tau_rotors + (COM - pad) x F,  axis = n x direction
-#M_pad is the moment of the applied wrench about the pad. A sideways force at the body with M_pad != 0 mostly swings
-#the body around the stuck pad (the rod is long and the yaw/pitch inertia small) instead of loading the pad; with
-#M_pad = 0 about the axis the push would swing it around, the whole force goes into the pad. For a sideways push that
-#axis is vertical (yaw), for an up/down push it's along the wall (pitch). Dividing by the lever makes it a force at the pad.
-#Derivatives: thrusts T_i = k_f omega_i^2, so dT_i = 2 k_f omega_i domega_i; the attitude error rotates R by dtheta x,
-#so for any term a . (R v) the attitude gradient is (R v) x a.
-#params: k_f, mass, gravity, mu, mixer, pad_offset from the model.
-#Returns (k, g_theta (2, 3), g_u (2, 4), constant (2,), scale) per push step.
 def cross3(a, b):
     #np.cross for two 3-vectors, without np.cross's overhead (which is most of its cost on vectors this small)
     return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
@@ -504,13 +359,22 @@ def quat_to_rot_matrix_batch(q):
                      2 * (x * z - w * y), 2 * (y * z + w * x), w * w - x * x - y * y + z * z], axis=-1).reshape(-1, 3, 3)
 
 
-def stuck_push_rows(nominal_state, nominal_input, nominal_output, reference_trajectory, contact_sigma, n, params, N):
-    #One row pair per push step: (step, g_theta (2, 3), g_u (2, 4), constants (2,), scale)
-    steps, g_theta, g_u, constants, scale = stuck_push_arrays(nominal_state, nominal_input, nominal_output,
-                                                              reference_trajectory, contact_sigma, n, params, N)
-    return [(int(k), g_theta[i], g_u[i], constants[i], float(scale[i])) for i, k in enumerate(steps)]
-
-
+#Push along the wanted slide direction at the steps where the pad should move faster than the nominal plan has it.
+#Wanted in-plane velocity = reference velocity + in-plane position error / CATCH_UP_TIME, so a pad left behind
+#(or stuck after the reference stops) still gets pushed. Each step's weight is scaled by how far the planned speed
+#along that direction falls short of the wanted speed: 1 when stuck, 0 at the wanted speed (no on/off switching).
+#
+#Two rows per push step, both from the applied wrench (rotor thrust and moments + gravity; no contact or aero), so
+#they're linear in the deviations without the model:
+#   force:  direction . F - target,          F = T b3 + m g,  target = PUSH_MARGIN * mu * F_n
+#   swing:  axis . M_pad / lever,             M_pad = R tau_rotors + (COM - pad) x F,  axis = n x direction
+#M_pad is the moment of the applied wrench about the pad. A sideways force at the body with M_pad != 0 mostly swings
+#the body around the stuck pad (the rod is long and the yaw/pitch inertia small) instead of loading the pad; with
+#M_pad = 0 about the axis the push would swing it around, the whole force goes into the pad. For a sideways push that
+#axis is vertical (yaw), for an up/down push it's along the wall (pitch). Dividing by the lever makes it a force at the pad.
+#Derivatives: thrusts T_i = k_f omega_i^2, so dT_i = 2 k_f omega_i domega_i; the attitude error rotates R by dtheta x,
+#so for any term a . (R v) the attitude gradient is (R v) x a.
+#params: k_f, mass, gravity, mu, mixer, pad_offset from the model.
 def stuck_push_arrays(nominal_state, nominal_input, nominal_output, reference_trajectory, contact_sigma, n, params, N):
     #All horizon steps at once. Returns the push steps (m,), and for each one the force and swing rows' attitude
     #gradients (m, 2, 3), input gradients (m, 2, 4) and constants (m, 2), and the push's scale (m,)
@@ -603,273 +467,20 @@ def pull_off_rows(nominal_state, nominal_input, reference_trajectory, contact_ga
     return rows
 
 
-#Builds the full 19-number linearized state from the nominal state and the 18-number correction
-def linearize_state(x_nom, dx_k):
-
-    # Computes the quaternion error mapping matrix for the linearization
-    # Converts small changes in euler angles to a quaternion perturbation
-    G = quat_error_map(x_nom[6:10])
-    return [x_nom[0:3]   + dx_k[0:3],          # position
-            x_nom[3:6]   + dx_k[3:6],          # velocity
-            x_nom[6:10]  + G @ dx_k[6:9],      # quaternion 
-            x_nom[10:13] + dx_k[9:12],         # angular velocity
-            x_nom[13:16] + dx_k[12:15],        # previous velocity
-            x_nom[16:19] + dx_k[15:18]]        # previous angular velocity
-
-#Performs MPC control using the Sequential Quadratic Programming (SQP) approach
-def mpc_control(A,B,C,D,nominal_state,nominal_input,nominal_output,input_vector_current,reference_trajectory,hover_thrust_values,horizon_length,d0,tau, wall_normal_vector, model_params, motor_speed_squared):
-
-    load_gurobi()
-
-    #Converts any torch tensors to numpy, since Gurobi only works with numpy
-    nominal_state = [to_np(x) for x in nominal_state]
-    nominal_output = [to_np(y) for y in nominal_output]
-    nominal_input = to_np(nominal_input)
-    hover_thrust_values = to_np(hover_thrust_values)
-    input_vector_current = to_np(input_vector_current)
-
-    #If the linearization produced NaN/inf anywhere, don't build the QP, fall back to the shifted plan
-    for name, matrices in [("A", A), ("B", B), ("C", C), ("D", D), ("output", nominal_output), ("state", nominal_state)]:
-        for k, matrix in enumerate(matrices):
-            if not np.all(np.isfinite(matrix)):
-                log_event("nan_linearization", f"{name}[{k}] - using the shifted previous plan")
-                return nominal_input
-
-    A, B, C, D = clean_jacobians(A), clean_jacobians(B), clean_jacobians(C), clean_jacobians(D)
-
-    #Initializes the MPC optimization model using Gurobi
-    build_start = timer()
-    mpc = gp.Model("Aerial_Manipulator", env=gurobi_env)
-    mpc.Params.OutputFlag = 0
-
-    #Sets the time limit for the solver and specifies that the problem is non-convex
-    mpc.Params.TimeLimit = 1.0
-    mpc.Params.NonConvex = 0 
-    #Barrier convergence tolerance: Gurobi's default (1e-8) is far tighter than an MPC step needs, and solves
-    #that stall just short of it are what come back as numerical trouble (12) or suboptimal (13)
-    mpc.Params.BarConvTol = 1e-6
-
-    #Creates the decision variables for the state and input deviations
-    #Sets limits for the input deviations based on the motor constraints
-    dx = mpc.addMVar((horizon_length + 1, STATE_SIZE - 1), lb=-GRB.INFINITY, name="dx")
-    du = mpc.addMVar((horizon_length, INPUT_SIZE), lb=MOTOR_MIN - nominal_input, ub=MOTOR_MAX - nominal_input, name="du")
-
-    #Motor lag: du are changes to the commands; the model sees the change in the effective rotor speed,
-    #effective_du[k] = rows k of M times all the command changes
-    effective_input, motor_matrix = motor_map(nominal_input[:horizon_length], motor_speed_squared, model_params["dt"])
-    du_all = du.reshape(-1)
-    effective_du = [motor_matrix[k * INPUT_SIZE:(k + 1) * INPUT_SIZE] @ du_all for k in range(horizon_length)]
-    slack_contact_distance = mpc.addMVar((horizon_length + 1,), lb=0, name="slack_contact_distance")
-    slack_approach = mpc.addMVar((horizon_length + 1,), lb=0, name="slack_approach")
-
-    #adds trust region constraints for the input deviations
-    #this makes sure the solution stays within a reasonable bound so
-    #the linearization remains valid
-    mpc.addConstr(du <= INPUT_TRUST_REGION)
-    mpc.addConstr(du >= -INPUT_TRUST_REGION)
-
-    #Adds the constraint that the initial state deviation is zero
-    mpc.addConstr(dx[0] == 0)
-
-    
-    #Extracts the reference trajectory components for the pad position, pad velocity, normal force, and contact flag
-    pad_ref_position = reference_trajectory['pad_position']
-    pad_ref_velocity = reference_trajectory['pad_velocity']
-    normal_force_ref = reference_trajectory['normal_force']
-    contact_flag = reference_trajectory['contact_flag']
-
-
-    #Steps where the pad should slide but the plan has it stuck, and the push needed there
-    sigma_all = [float(snap_gate(calculate_contact_gate(nominal_output[k][12], d0, tau))) * contact_flag[k]
-                 for k in range(horizon_length + 1)]
-    push_rows = {k: (g_theta, g_u, constant, scale) for k, g_theta, g_u, constant, scale in stuck_push_rows(
-        nominal_state, effective_input, nominal_output, reference_trajectory, sigma_all,
-        np.asarray(wall_normal_vector, dtype=float), model_params, horizon_length)}
-
-    #Input cost: thrust and moments away from hover
-    wrench_matrices, wrench_values = input_wrench_rows(nominal_input[:horizon_length], hover_thrust_values, model_params)
-
-    #Steps where the pad should be off the wall but the plan has it touching, and the pull-off needed there
-    gate_all = [float(snap_gate(calculate_contact_gate(nominal_output[k][12], d0, tau))) for k in range(horizon_length)]
-    pull_rows = {k: (g_theta, g_u, constant, scale) for k, g_theta, g_u, constant, scale in pull_off_rows(
-        nominal_state, effective_input, reference_trajectory, gate_all, np.asarray(wall_normal_vector, dtype=float),
-        model_params, horizon_length)}
-
-    #Initializes the cost function to zero
-    cost = 0
-    for k in range(horizon_length + 1):
-
-        #Calculates the contact gate for the current time step
-        contact_gate = float(snap_gate(calculate_contact_gate(nominal_output[k][12], d0, tau)))
-
-        #Computes the contact sigma by multiplying the contact gate with the contact flag
-        contact_sigma = contact_gate * contact_flag[k]
-
-
-        #Computes the linearized output for the current time step
-        #outputs dont depend on the input deviations in this linearization
-        if k < horizon_length:
-            dy = C[k] @ dx[k] + D[k] @ effective_du[k]
-        else:
-            dy = C[k] @ dx[k]
-        linearized_output = nominal_output[k] + dy
-
-        #extracts the individual components from the linearized output
-        lin_roll = linearized_output[1]
-        lin_pitch = linearized_output[2]
-        lin_pad_pos = linearized_output[3:6]
-        lin_pad_vel = linearized_output[6:9]
-        lin_rod_unit = linearized_output[9:12]
-        lin_pad_dist   = linearized_output[12]
-        lin_rotor_dist = linearized_output[13:17]
-        
-        #All terms related to the input, and use k = 0 .. N-1
-        if k < horizon_length:
-
-            lin_normal_force = linearized_output[0:1]
-
-            #Computes the linearized input for the current time step
-            linearized_input = nominal_input[k] + du[k]
-
-            #Computes the previous linearized input for the current time step
-            previous_lin_input = nominal_input[k-1] + du[k-1] if k > 0 else input_vector_current
-
-            #Adds the linearized system dynamics constraint for the current time step
-            mpc.addConstr(dx[k + 1] == A[k] @ dx[k] + B[k] @ effective_du[k])
-
-           
-
-            #Input cost: thrust and moments away from hover, per axis
-            cost += squared_error(mpc, wrench_matrices[k] @ du[k] + wrench_values[k], 4)
-            #Proximal cost: change from the nominal plan
-            if PROXIMAL_WEIGHT > 0:
-                cost += PROXIMAL_WEIGHT * squared_error(mpc, du[k], 4)
-            #Input change cost
-            cost += input_change_weight(model_params["dt"]) * squared_error(mpc, linearized_input - previous_lin_input, 4)
-            #Normal force error cost
-            #Normal force error whenever the pad is at the wall, over the whole trajectory (the reference
-            #force is 0 outside the contact phase, so touching the wall when it shouldn't costs the same everywhere)
-            cost += contact_gate * NORMAL_FORCE_WEIGHT * squared_error(mpc, lin_normal_force - normal_force_ref[k], 1)
-            #Push to break the pad loose (only at stuck steps of a slide)
-            if k in push_rows:
-                g_theta, g_u, constant, scale = push_rows[k]
-                cost += scale * PUSH_WEIGHT * squared_error(mpc, g_theta @ dx[k][6:9] + g_u @ effective_du[k] + constant, 2)
-            #Pull the pad off the wall (only where the reference says no contact but the plan has it touching)
-            if k in pull_rows:
-                g_theta, g_u, constant, scale = pull_rows[k]
-                cost += scale * PUSH_WEIGHT * squared_error(mpc, g_theta[None] @ dx[k][6:9] + g_u[None] @ effective_du[k] + constant, 1)
-
-            #Adds the constraints related to motor change limits for each rotor
-            mpc.addConstr(linearized_input - previous_lin_input <= motor_change_limit(model_params["dt"]))
-            mpc.addConstr(linearized_input - previous_lin_input >= -motor_change_limit(model_params["dt"]))
-
-
-        #All terms related to the state, output, and input linearization, and use k = 1 .. N
-        #dx_0 = 0, so k = 0 is a constant
-        if k >= 1:
-
-            #Computes the linearized state, output, and input for the current time step
-            position, velocity, quaternion, angular_velocity, velocity_prev, angular_velocity_prev = linearize_state(nominal_state[k], dx[k])
-
-
-            
-
-            #Rod orientation error: the rod direction's components along the wall (yaw) and up the wall (pitch),
-            #both zero when the rod points straight into the wall
-            along_wall, up_wall = wall_axes(wall_normal_vector)
-            rod_yaw, rod_pitch = along_wall @ lin_rod_unit, up_wall @ lin_rod_unit
-
-            #Computes the tangent projection matrix based on the contact sigma and wall normal vector
-            tangent_projection = np.eye(3) - contact_sigma * np.outer(wall_normal_vector, wall_normal_vector)
-
-             #Slack variable cost
-            cost += slack_contact_distance[k] * SLACK_WEIGHT_CONTACT_DISTANCE
-            cost += slack_approach[k] * SLACK_WEIGHT_APPROACH
-            
-            #Position error cost
-            cost += POSITION_WEIGHT * squared_error(mpc, tangent_projection @ (lin_pad_pos - pad_ref_position[k]), 3)
-            #Velocity error cost
-            cost += VELOCITY_WEIGHT * squared_error(mpc, tangent_projection @ (lin_pad_vel - pad_ref_velocity[k]), 3)
-            #Rod orientation error cost
-            cost += ROD_YAW_WEIGHT * squared_error(mpc, rod_yaw, 1)
-            cost += ROD_PITCH_WEIGHT * squared_error(mpc, rod_pitch, 1)
-            #Angular velocity error cost
-            cost += ANG_VEL_WEIGHT * squared_error(mpc, angular_velocity, 3)
-
-            #Addes constraints related to contact with the wall
-            #and how the end effector should be within a certain distance from the wall during contact
-            if contact_sigma >= 0.5:
-                mpc.addConstr(lin_pad_dist <= CONTACT_MAX_DIST + slack_contact_distance[k])
-
-            #Adds the constraint related to the minimum distance of the rotors from the wall
-            mpc.addConstr(lin_rotor_dist >= ROTOR_MIN_DIST)
-
-            #Approach speed limit: speed into the wall under gap / APPROACH_TIME + TOUCH_SPEED, while not touching
-            if contact_gate < 0.5:
-                speed_into_wall = -(wall_normal_vector @ lin_pad_vel)
-                gap = lin_pad_dist - model_params["contact_radius"]
-                mpc.addConstr(speed_into_wall - gap / APPROACH_TIME <= TOUCH_SPEED + slack_approach[k])
-
-            #Adds the constraints related to roll and pitch limits
-            mpc.addConstr(lin_roll <= ROLL_LIM)
-            mpc.addConstr(lin_roll >= -ROLL_LIM)
-            mpc.addConstr(lin_pitch <= PITCH_LIM)
-            mpc.addConstr(lin_pitch >= -PITCH_LIM)
-
-
-
-    #Terminal cost on the error at the end of the horizon
-    if TERMINAL_WEIGHT > 0:
-        L = terminal_cost_factor(A[horizon_length - 1], B[horizon_length - 1], model_params["dt"])
-        if L is not None:
-            S, c = terminal_error(nominal_state, reference_trajectory, sigma_all[horizon_length],
-                                  np.asarray(wall_normal_vector, dtype=float), model_params["pad_offset"], horizon_length)
-            cost += squared_error(mpc, L @ S @ dx[horizon_length] + L @ c, len(L))
-
-    #Sets the objective as minimizing the total cost
-    mpc.setObjective(cost, GRB.MINIMIZE)
-
-    #Optimizes the MPC problem to find the optimal du input sequence
-    solve_start = timer()
-    try:
-        solve_qp(mpc, A)
-    except gp.GurobiError as error:
-        log_event("solver_error", f"{error} - using the shifted previous plan")
-        return nominal_input
-    print(f"  QP build: {solve_start - build_start:.3f} s | QP solve: {timer() - solve_start:.3f} s")
-
-    if mpc.Status == GRB.SUBOPTIMAL:
-        log_event("solve_suboptimal", "using it anyway")
-    elif mpc.Status != GRB.OPTIMAL:
-        log_event("solve_failed", f"status {mpc.Status} - using the shifted previous plan")
-        return nominal_input
-
-    #Takes the optimized du input sequence and adds it to the nominal input to get the actual input sequence
-    input_sequence = du.X + nominal_input
-    log_solution([slack_contact_distance.X.max(), slack_approach.X.max()], input_sequence[0], du.X[0],
-                 np.full(INPUT_SIZE, INPUT_TRUST_REGION))
-
-    return input_sequence
-
-
-#Batched QP builder: the same MPC problem as mpc_control, but built for the whole horizon at once with arrays,
-#instead of one horizon step at a time.
+#---------------------------------- The QP ----------------------------------------
+#The MPC problem for the whole horizon at once, written with arrays.
 #
 #Every cost and constraint row belongs to one horizon step k = 0..N and acts on that step's
 #   xi_k = [dx_k (18), z_k (4), du_{k-1} (4), du_k (4)]
 #z is the motor lag state (motor_lag_rows), z_0 = 0; du_{k-1} is only there for the input change from one step to
-#the next. The outputs are y_k = y_nominal_k + C_k dx_k + D_k d_omega_k, with the effective rotor speed change
-#d_omega_k = omega_u du_k + omega_z z_k, so each step's outputs are a (17, 30) matrix acting on xi_k.
+#the next. The model's input is the effective rotor speed, whose change is d_omega_k = omega_u d_rotor_k + omega_z z_k,
+#and the rotor commands' change comes from the inner loop: d_rotor_k = rotor_from_dx_k dx_k + rotor_from_du_k du_k.
+#The outputs are y_k = y_nominal_k + C_k dx_k + D_k d_omega_k, so each step's outputs are a (17, 30) matrix acting on xi_k.
 #
-#The QP is written down once as these rows (StageRows), then handed to one of two solvers (QP_SOLVER in the run file):
-#   "hpipm":  the QP solver inside acados. It knows the problem is an MPC (each step only couples to the next) and
-#             solves it with a Riccati recursion one step at a time, so its cost grows linearly with N and unstable
-#             A_k don't hurt its conditioning (no pre-stabilization needed). Its problem has the same size every MPC
-#             step (constraints that don't apply at a step are switched off, not removed), so it's set up once and
-#             each step only passes in the new numbers.
-#   "gurobi": a general sparse QP solver (barrier), on the same rows stacked over the horizon. Needs the
-#             pre-stabilization to stay well conditioned.
-#Both get the exact same costs and constraints, so they give the same plan up to the solvers' tolerances.
+#The QP is written down once as these rows (StageRows), then handed to HPIPM, which solves it with a Riccati recursion
+#one step at a time (its cost grows linearly with N, and unstable A_k don't hurt its conditioning). Its problem has
+#the same size every MPC step (constraints that don't apply at a step are switched off, not removed), so it's set up
+#once and each step only passes in the new numbers.
 
 #Where each part of xi_k sits
 DX, Z, PREVIOUS_DU, DU = slice(0, 18), slice(18, 22), slice(22, 26), slice(26, 30)
@@ -905,25 +516,25 @@ class StageRows:
 
 
 def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output, input_vector_current,
-                        reference_trajectory, hover_thrust_values, horizon_length, d0, tau, wall_normal_vector,
-                        model_params, motor_speed_squared, return_plan=False, qp_solver="hpipm",
-                        rotor_commands=None, command_jacobians=None, hover_command=None):
-    #Two kinds of inputs:
-    #   rotor speed commands (the default): nominal_input (N, 4) are the rotor commands themselves
-    #   thrust + body rates (rotor_commands given): nominal_input (N, 4) are [thrust, p, q, r] commands, rotor_commands
-    #     (N, 4) the rotor speed commands the inner loop gives for them along the nominal rollout, command_jacobians
-    #     (from_state (N, 4, 18), from_command (N, 4, 4), unclipped (N, 4)) their derivatives
-    #     (InnerLoop.speed_command_jacobians) and their values before the rotor limits, and hover_command (4,) the
-    #     command at hover. Linearized, the rotor commands change by
-    #     from_state dx + from_command du, and that replaces du wherever the rotor speeds enter.
-    #model_params: dict(k_f, mass, gravity, mu, contact_radius, dt, mixer, pad_offset) from the model, for the stuck push,
-    #the approach speed, the motor lag (dt is the MPC step), and the input cost (mixer: rotor thrusts -> thrust and
-    #moments; pad_offset: COM -> pad center, body frame)
-    #motor_speed_squared: (4,) the rotors' squared speeds right now (from motor_step in the run file)
-    #nominal_input: the nominal COMMANDS; A, B, C, D are linearized at the effective (lagged) speeds they give
-    #return_plan=True also returns the planned outputs (N+1, 17): what the QP predicts the outputs
-    #will be with its chosen inputs, y_nom + C dx + D du (the nominal outputs if the solve fails)
-    #qp_solver: "hpipm" or "gurobi" (see above)
+                        reference_trajectory, hover_speeds, hover_command, wall_normal_vector, model_params,
+                        motor_speed_squared, rotor_commands, command_jacobians):
+    #One MPC update: the QP about the nominal plan, solved, and the new command sequence.
+    #A, B, C, D: the model's linearization over the horizon (N steps; C has N+1), at the effective (lagged) rotor speeds
+    #nominal_state (N+1, 19), nominal_output (N+1, 17): the nominal rollout of the shifted previous plan
+    #nominal_input (N, 4): that plan's [thrust, p, q, r] commands;  input_vector_current (4,): the command applied now
+    #reference_trajectory: the reference window (N+1 points, trajectory_generator.get_reference_window)
+    #hover_speeds (4,): hover rotor speeds (scales the motor lag state);  hover_command (4,): the command at hover
+    #wall_normal_vector (3,)
+    #model_params: dict(k_f, mass, gravity, mu, contact_radius, dt, mixer, pad_offset) from the model, for the push and
+    #pull-off, the approach speed, the contact gate and the motor lag (dt is the MPC step; mixer: rotor thrusts ->
+    #thrust and moments; pad_offset: COM -> pad center, body frame)
+    #motor_speed_squared (4,): the rotors' squared speeds right now
+    #rotor_commands (N, 4): the rotor speed commands the inner loop gives along the nominal rollout
+    #command_jacobians: (from_state (N, 4, 18), from_command (N, 4, 4), unclipped (N, 4)), the rotor commands'
+    #derivatives (InnerLoop.speed_command_jacobians) and their values before the rotor limits. Linearized, the rotor
+    #commands change by from_state dx + from_command du.
+    #Returns the command sequence (N, 4) and the outputs the QP planned on, y_nom + C dx + D d_omega (N+1, 17); the
+    #shifted previous plan and its nominal outputs if the solve fails.
     call_start = timer()
     last_timing.clear()
 
@@ -931,15 +542,14 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     nominal_state = [to_np(x) for x in nominal_state]
     nominal_output = [to_np(y) for y in nominal_output]
     nominal_input = to_np(nominal_input)
-    hover_thrust_values = to_np(hover_thrust_values)
+    hover_speeds = to_np(hover_speeds)
     input_vector_current = to_np(input_vector_current)
-    rates = rotor_commands is not None
-    if rates and qp_solver != "hpipm":
-        raise ValueError("thrust + body rate commands are only set up for QP_SOLVER = 'hpipm'")
+    N = len(nominal_input)
 
     #What to return when the solve doesn't work: the shifted previous plan, and its nominal outputs
     def fallback():
-        return (nominal_input, np.array(nominal_output[:horizon_length + 1])) if return_plan else nominal_input
+        last_timing["qp_total"] = timer() - call_start
+        return nominal_input, np.array(nominal_output[:N + 1])
 
     #If the linearization produced NaN/inf anywhere, don't build the QP, fall back to the shifted plan
     arrays = dict(A=A, B=B, C=C, D=D, output=nominal_output, state=nominal_state)
@@ -948,13 +558,11 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
         finite = np.isfinite(matrices).reshape(len(matrices), -1).all(axis=1)
         if not finite.all():
             log_event("nan_linearization", f"{name}[{int(np.argmin(finite))}] - using the shifted previous plan")
-            last_timing["qp_total"] = timer() - call_start
             return fallback()
 
     A, B, C, D = (clean_jacobians(arrays[name]) for name in "ABCD")
 
     build_start = timer()
-    N = horizon_length
     nu, ny = INPUT_SIZE, len(nominal_output[0])     # 4, 17
     n = np.asarray(wall_normal_vector, dtype=float)
     dt = model_params["dt"]
@@ -971,29 +579,24 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     # ---------------- Linear model ----------------
 
-    #Motor lag: the model's input is the effective rotor speed, d_omega = omega_u du + omega_z z (motor_lag_rows).
-    #Every place the model's input enters (B, D, and the push) acts on d_omega; the input costs and limits stay on
-    #the commands. lag_scale (2 x hover speed) keeps z in rad/s.
-    lag_scale = 2.0 * np.maximum(hover_thrust_values, 1.0)
-    nominal_rotor = np.asarray(rotor_commands, dtype=float)[:N] if rates else nominal_input[:N]
+    #Motor lag: the model's input is the effective rotor speed, d_omega = omega_u d_rotor + omega_z z (motor_lag_rows).
+    #Every place the model's input enters (B, D, and the push) acts on d_omega. lag_scale (2 x hover speed) keeps z in
+    #rad/s.
+    lag_scale = 2.0 * np.maximum(hover_speeds, 1.0)
+    nominal_rotor = np.asarray(rotor_commands, dtype=float)[:N]
     effective_input, omega_from_u, omega_from_z, z_from_u = motor_lag_rows(nominal_rotor, motor_speed_squared, dt, lag_scale)
     lag_end, _ = motor_lag_factors(dt)
 
-    #The rotor commands' change: d_rotor = rotor_from_dx dx + rotor_from_du du (just du for rotor commands: None)
-    rotor_from_dx = rotor_from_du = None
-    if rates:
-        rotor_from_dx, rotor_from_du, unclipped_rotor = (np.asarray(M, dtype=float)[:N] for M in command_jacobians)
+    #The rotor commands' change through the inner loop: d_rotor = rotor_from_dx dx + rotor_from_du du
+    rotor_from_dx, rotor_from_du, unclipped_rotor = (np.asarray(M, dtype=float)[:N] for M in command_jacobians)
 
     def through_rotors(steps, g):
         #Rows on xi_k for g (m, 4) d_omega_k: the effective speeds' change, d_omega = omega_u d_rotor + omega_z z
         g_rotor = g * omega_from_u[steps]
         rows = np.zeros(g.shape[:-1] + (STAGE_WIDTH,))
         rows[..., Z] = g * omega_from_z[steps]
-        if rates:
-            rows[..., DX] = np.einsum("...r,...rx->...x", g_rotor, rotor_from_dx[steps])
-            rows[..., DU] = np.einsum("...r,...ru->...u", g_rotor, rotor_from_du[steps])
-        else:
-            rows[..., DU] = g_rotor
+        rows[..., DX] = np.einsum("...r,...rx->...x", g_rotor, rotor_from_dx[steps])
+        rows[..., DU] = np.einsum("...r,...ru->...u", g_rotor, rotor_from_du[steps])
         return rows
 
     #Outputs at every step as rows on xi_k (the last step has no input, so no D part)
@@ -1003,65 +606,51 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     y_nominal = np.array(nominal_output[:N + 1])                                  # (N+1, 17)
 
     #Contact gate at every step, from the nominal pad distance (output 12), times the contact flag
-    contact_gate = snap_gate(expit((d0 - y_nominal[:, 12]) / tau))    #expit = 1/(1+exp(-x)) without overflow
+    gate_center = model_params["contact_radius"] + CONTACT_GATE_MARGIN
+    contact_gate = snap_gate(expit((gate_center - y_nominal[:, 12]) / CONTACT_GATE_TAU))    #expit: 1/(1+exp(-x))
     contact_sigma = reference_trajectory["contact_flag"][:N + 1] * contact_gate
 
-    #Input bounds: the motor limits and the trust region (thrust + rates: the thrust the rotors can make, the rate limit,
-    #and the trust region; the rotors' own limits are constraints below)
-    if rates:
-        k_f = model_params["k_f"]
-        command_min = np.array([nu * k_f * MOTOR_MIN ** 2, -RATE_LIMIT, -RATE_LIMIT, -RATE_LIMIT])
-        command_max = np.array([nu * k_f * MOTOR_MAX ** 2, RATE_LIMIT, RATE_LIMIT, RATE_LIMIT])
-        trust_region = COMMAND_TRUST_REGION
-    else:
-        command_min, command_max, trust_region = MOTOR_MIN, MOTOR_MAX, np.full(nu, INPUT_TRUST_REGION)
-    du_lower = np.maximum(command_min - nominal_input[:N], -trust_region)      # (N, 4)
-    du_upper = np.minimum(command_max - nominal_input[:N], trust_region)
+    #Input bounds: the thrust the rotors can make, the rate limit, and the trust region (the rotors' own limits are
+    #constraints below)
+    k_f = model_params["k_f"]
+    command_min = np.array([nu * k_f * MOTOR_MIN ** 2, -RATE_LIMIT, -RATE_LIMIT, -RATE_LIMIT])
+    command_max = np.array([nu * k_f * MOTOR_MAX ** 2, RATE_LIMIT, RATE_LIMIT, RATE_LIMIT])
+    du_lower = np.maximum(command_min - nominal_input[:N], -COMMAND_TRUST_REGION)      # (N, 4)
+    du_upper = np.minimum(command_max - nominal_input[:N], COMMAND_TRUST_REGION)
 
 
     # ---------------- Input costs and constraints (k = 0..N-1) ----------------
 
-    #Input cost: thrust and moments away from hover, per axis (the tolerances are already in the rows); thrust + rates:
-    #the commands away from hover, per input
+    #Input cost: the commands away from hover, per input
     identity_rows = one_hot_rows(DU, np.tile(np.eye(nu), (N, 1)))
-    if rates:
-        qp.cost(np.repeat(input_steps, nu), identity_rows, (nominal_input[:N] - hover_command).ravel(),
-                np.tile(1.0 / COMMAND_TOLERANCE ** 2, N))
-    else:
-        wrench_matrices, wrench_values = input_wrench_rows(nominal_input[:N], hover_thrust_values, model_params)
-        qp.cost(np.repeat(input_steps, nu), one_hot_rows(DU, np.concatenate(wrench_matrices)),
-                np.concatenate(wrench_values), 1.0)
+    qp.cost(np.repeat(input_steps, nu), identity_rows, (nominal_input[:N] - hover_command).ravel(),
+            np.tile(1.0 / COMMAND_TOLERANCE ** 2, N))
 
-    #Proximal cost: change from the nominal plan (du itself); for thrust + rates, scaled from the rotor commands' by
-    #each input's trust region
-    if PROXIMAL_WEIGHT > 0:
-        proximal = PROXIMAL_WEIGHT * (INPUT_TRUST_REGION / trust_region) ** 2
-        qp.cost(np.repeat(input_steps, nu), identity_rows, np.zeros(N * nu), np.tile(proximal, N))
+    #Proximal cost: change from the nominal plan (du itself)
+    if PROXIMAL_FRACTION > 0:
+        qp.cost(np.repeat(input_steps, nu), identity_rows, np.zeros(N * nu),
+                np.tile(1.0 / (PROXIMAL_FRACTION * COMMAND_TRUST_REGION) ** 2, N))
 
     #Input change from one step to the next (step 0 is compared with the input applied right now), as a cost and,
-    #within the motor change limit, a hard constraint
+    #within the change limit, a hard constraint
     change_rows = identity_rows.copy()
     change_rows[nu:, PREVIOUS_DU] = -np.tile(np.eye(nu), (N - 1, 1))
     previous_nominal_input = np.vstack([input_vector_current, nominal_input[:N - 1]])
     nominal_change = (nominal_input[:N] - previous_nominal_input).ravel()
-    if rates:
-        change_weight, change_limit = 1.0 / (COMMAND_CHANGE_TOLERANCE * dt) ** 2, COMMAND_CHANGE_LIMIT * dt
-    else:
-        change_weight, change_limit = np.full(nu, input_change_weight(dt)), np.full(nu, motor_change_limit(dt))
+    change_weight, change_limit = 1.0 / (COMMAND_CHANGE_TOLERANCE * dt) ** 2, COMMAND_CHANGE_LIMIT * dt
     qp.cost(np.repeat(input_steps, nu), change_rows, nominal_change, np.tile(change_weight, N))
     change_limit = np.tile(change_limit, N)
     qp.constraint("input_change", np.repeat(input_steps, nu), change_rows,
                   -change_limit - nominal_change, change_limit - nominal_change)
 
-    #Thrust + rates: the rotor commands the inner loop will give stay within the rotors' limits (soft). On the commands
-    #before the limits, so a plan that would saturate a rotor is seen as one (the inner loop's limiting is a backstop)
-    if rates:
-        rotor_rows = np.zeros((N, nu, STAGE_WIDTH))
-        rotor_rows[:, :, DX] = rotor_from_dx
-        rotor_rows[:, :, DU] = rotor_from_du
-        qp.constraint("rotor_commands", np.repeat(input_steps, nu), rotor_rows.reshape(N * nu, STAGE_WIDTH),
-                      (MOTOR_MIN - unclipped_rotor).ravel(), (MOTOR_MAX - unclipped_rotor).ravel(),
-                      slack_weight=SLACK_WEIGHT_ROTOR)
+    #The rotor commands the inner loop will give stay within the rotors' limits (soft). On the commands before the
+    #limits, so a plan that would saturate a rotor is seen as one (the inner loop's limiting is a backstop)
+    rotor_rows = np.zeros((N, nu, STAGE_WIDTH))
+    rotor_rows[:, :, DX] = rotor_from_dx
+    rotor_rows[:, :, DU] = rotor_from_du
+    qp.constraint("rotor_commands", np.repeat(input_steps, nu), rotor_rows.reshape(N * nu, STAGE_WIDTH),
+                  (MOTOR_MIN - unclipped_rotor).ravel(), (MOTOR_MAX - unclipped_rotor).ravel(),
+                  slack_weight=SLACK_WEIGHT_ROTOR)
 
     #Normal force error whenever the pad is at the wall, over the whole trajectory (the reference
     #force is 0 outside the contact phase, so touching the wall when it shouldn't costs the same everywhere)
@@ -1115,14 +704,12 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
     qp.cost(np.repeat(later_steps, 3), angular_velocity_rows,
             np.array([nominal_state[k][10:13] for k in later_steps]), ANG_VEL_WEIGHT)
 
-    #Terminal cost on the error at step N (see TERMINAL_WEIGHT)
+    #Terminal cost on the error at step N (see TERMINAL_WEIGHT), with the inner loop's feedback part of the last step's
+    #dynamics (the motor lag left out: in steady state the rotors run at their commands)
     if TERMINAL_WEIGHT > 0:
-        #With thrust + rates, the inner loop's feedback is part of the last step's dynamics (the motor lag left out,
-        #as it is for rotor commands: in steady state the rotors run at their commands)
-        A_last, B_last = A[N - 1], B[N - 1]
-        if rates:
-            A_last, B_last = A_last + B_last @ rotor_from_dx[N - 1], B_last @ rotor_from_du[N - 1]
-        L = terminal_cost_factor(A_last, B_last, dt, change_weight)
+        A_last = A[N - 1] + B[N - 1] @ rotor_from_dx[N - 1]
+        B_last = B[N - 1] @ rotor_from_du[N - 1]
+        L = terminal_cost_factor(A_last, B_last, change_weight)
         if L is not None:
             S, c = terminal_error(nominal_state, reference_trajectory, contact_sigma[N], n, model_params["pad_offset"], N)
             qp.cost(np.full(len(L), N), one_hot_rows(DX, L @ S), L @ c, 1.0)
@@ -1156,201 +743,34 @@ def mpc_control_batched(A, B, C, D, nominal_state, nominal_input, nominal_output
 
     # ---------------- Solve ----------------
 
-    dynamics = (A[:N], B[:N], omega_from_u, omega_from_z, z_from_u, lag_end)
+    dynamics = (A[:N], B[:N], omega_from_u, omega_from_z, z_from_u, lag_end, rotor_from_dx, rotor_from_du)
     last_timing["qp_rows"] = timer() - build_start
-    if qp_solver == "hpipm":
-        input_scale = COMMAND_TOLERANCE if rates else np.full(nu, HPIPM_INPUT_SCALE)
-        xi = solve_hpipm(qp, N, dynamics + (rotor_from_dx, rotor_from_du), du_lower, du_upper, input_scale)
-    else:
-        xi = solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt)
-    if "qp_solve" in last_timing:
-        print(f"  QP rows: {last_timing['qp_rows']:.3f} s | setup: {last_timing['qp_setup']:.3f} s | "
-              f"solve: {last_timing['qp_solve']:.3f} s"
-              + (f" ({last_timing['qp_iterations']} iterations)" if "qp_iterations" in last_timing else ""))
+    xi = solve_hpipm(qp, N, dynamics, du_lower, du_upper, COMMAND_TOLERANCE)
+    print(f"  QP rows: {last_timing['qp_rows']:.3f} s | setup: {last_timing['qp_setup']:.3f} s | "
+          f"solve: {last_timing['qp_solve']:.3f} s ({last_timing['qp_iterations']} iterations)")
     if xi is None:
-        last_timing["qp_total"] = timer() - call_start
         return fallback()
 
     slack_maxes = [qp.violation("contact_distance", xi), qp.violation("approach", xi)]
     print(f"  max slack: contact {1000 * slack_maxes[0]:.2f} mm, approach {100 * slack_maxes[1]:.1f} cm/s")
 
-    #Optimized input sequence = nominal + deviation
+    #Optimized command sequence = nominal + deviation
     du = xi[:N, DU]
     input_sequence = du + nominal_input[:N]
-    first_rotor_commands = unclipped_rotor[0] + rotor_from_du[0] @ du[0] if rates else nominal_rotor[0] + du[0]
-    log_solution(slack_maxes, first_rotor_commands, du[0], trust_region)
-    #The outputs the QP planned on with those inputs
+    log_solution(slack_maxes, unclipped_rotor[0] + rotor_from_du[0] @ du[0], du[0], COMMAND_TRUST_REGION)
+    #The outputs the QP planned on with those commands
     planned_outputs = y_nominal + np.einsum("kyc,kc->ky", outputs, xi)
     last_timing["qp_total"] = timer() - call_start
-    return (input_sequence, planned_outputs) if return_plan else input_sequence
-
-
-#Each step's xi_k from the solution's dx (N+1, 18), du (N, 4) and z (N, 4)
-def stage_solution(dx, du, z):
-    N = len(du)
-    xi = np.zeros((N + 1, STAGE_WIDTH))
-    xi[:, DX] = dx
-    xi[:N, Z] = z
-    xi[1:, PREVIOUS_DU] = du
-    xi[:N, DU] = du
-    return xi
-
-
-#The rows stacked over the horizon, for Gurobi: each row as Mx @ dx + Mu @ du + Mz @ z over
-#dx: (N+1)*18, du: N*4, z: N*4 (a row's du_{k-1} part goes on du's previous step)
-def stacked(steps, rows, N):
-    nx, nu = STATE_SIZE - 1, INPUT_SIZE
-    count = len(steps)
-    row_index = np.repeat(np.arange(count), nx)
-    Mx = sp.csr_matrix((rows[:, DX].ravel(), (row_index, (steps[:, None] * nx + np.arange(nx)).ravel())),
-                       shape=(count, (N + 1) * nx))
-    def on_inputs(part, step_of_column):
-        #Only the entries that exist (z and du stop at step N-1, du_{k-1} starts at step 1)
-        values = rows[:, part]
-        columns = step_of_column[:, None] * nu + np.arange(nu)
-        keep = (step_of_column[:, None] >= 0) & (step_of_column[:, None] < N) & np.ones((1, nu), dtype=bool)
-        if np.any(values[~keep] != 0):
-            raise ValueError("a QP row uses an input or lag state outside the horizon")
-        row_numbers = np.repeat(np.arange(count), nu).reshape(count, nu)
-        return sp.csr_matrix((values[keep], (row_numbers[keep], columns[keep])), shape=(count, N * nu))
-    Mu = on_inputs(DU, steps) + on_inputs(PREVIOUS_DU, steps - 1)
-    Mz = on_inputs(Z, steps)
-    return Mx, Mu, Mz
-
-
-#Sum of weight * (Mx @ dx + Mu @ du + c)^2 over every row, through one error variable per row.
-#Each row is scaled by sqrt(weight) so the objective's Q matrix stays the identity (always convex).
-def stacked_squared_error(mpc, weights, Mx, dx, Mu, du, c, Mz=None, z=None):
-    scale = sp.diags(np.sqrt(weights))
-    error = mpc.addMVar(len(c), lb=-GRB.INFINITY)
-    expression = drop_small(scale @ Mx) @ dx + drop_small(scale @ Mu) @ du + scale @ c
-    if Mz is not None:
-        expression = expression + drop_small(scale @ Mz) @ z
-    mpc.addConstr(error == expression)
-    return error @ error
-
-
-#Gurobi: the rows stacked over the horizon as one sparse problem. Returns each step's xi_k, or None if the solve failed.
-def solve_gurobi(qp, N, dynamics, du_lower, du_upper, dt):
-    load_gurobi()
-    setup_start = timer()
-    nx, nu = STATE_SIZE - 1, INPUT_SIZE
-    A, B, omega_from_u, omega_from_z, z_from_u, lag_end = dynamics
-    du_lower, du_upper = du_lower.ravel(), du_upper.ravel()
-
-    mpc = gp.Model("Aerial_Manipulator_batched", env=gurobi_env)
-    mpc.Params.OutputFlag = 0
-    mpc.Params.TimeLimit = 1.0
-    mpc.Params.NonConvex = 0
-    #Barrier convergence tolerance: Gurobi's default (1e-8) is far tighter than an MPC step needs, and solves
-    #that stall just short of it are what come back as numerical trouble (12) or suboptimal (13)
-    mpc.Params.BarConvTol = 1e-6
-
-    dx = mpc.addMVar((N + 1) * nx, lb=-GRB.INFINITY, name="dx")
-    z = mpc.addMVar(N * nu, lb=-GRB.INFINITY, name="motor_lag")
-
-    #Pre-stabilization: du = K_big dx + v, with K_k applied to dx_k at every step k = 0..N-1 (K_big = 0 when off).
-    #The gains ignore the motor lag (they're designed as if the command acted at once); that's fine, since they only
-    #change the solver's coordinates, not which plans are feasible or optimal.
-    #Every cost and constraint written as Mx @ dx + Mu @ du becomes (Mx + Mu K_big) @ dx + Mu @ v.
-    gains = prestabilizing_gains(A, B, dt) if PRESTABILIZE else [np.zeros((nu, nx))] * N
-    K_big = sp.hstack([sp.block_diag(gains), sp.csr_matrix((N * nu, nx))], format="csr")
-
-    def fold(Mx, Mu):
-        Mu = sp.csr_matrix(Mu)
-        return (sp.csr_matrix(Mx) + Mu @ K_big).tocsr(), Mu
-
-    def linear(Mx, Mu, Mz):
-        #The linear expression Mx @ dx + Mu @ du + Mz @ z, in terms of dx, v and z
-        Mx, Mu = fold(Mx, Mu)
-        return drop_small(Mx) @ dx + drop_small(Mu) @ v + drop_small(Mz) @ z
-
-    #Input bounds: simple bounds on v when not pre-stabilized, linear constraints on K dx + v when pre-stabilized
-    if PRESTABILIZE:
-        v = mpc.addMVar(N * nu, lb=-GRB.INFINITY, name="v")
-        bounded_input = linear(sp.csr_matrix((N * nu, (N + 1) * nx)), sp.eye(N * nu), sp.csr_matrix((N * nu, N * nu)))
-        mpc.addConstr(bounded_input >= du_lower)
-        mpc.addConstr(bounded_input <= du_upper)
-    else:
-        v = mpc.addMVar(N * nu, lb=du_lower, ub=du_upper, name="du")
-
-    #Initial state deviation is zero, and so is the motor lag state's (the motors' speeds now are known)
-    mpc.addConstr(dx[:nx] == 0)
-    mpc.addConstr(z[:nu] == 0)
-
-    #Motor lag recursion: z_{k+1} - end z_k - z_from_u_k du_k = 0 for k = 0..N-2
-    if N > 1:
-        lag_next = sp.eye((N - 1) * nu, N * nu, k=nu) - lag_end * sp.eye((N - 1) * nu, N * nu)
-        lag_input = -sp.eye((N - 1) * nu, N * nu) @ sp.diags(z_from_u.ravel())
-        mpc.addConstr(linear(sp.csr_matrix(((N - 1) * nu, (N + 1) * nx)), lag_input, lag_next) == 0)
-
-    #dx_{k+1} = A_k dx_k + B_k d_omega_k for every k, as one block equation:
-    #   [ -A_0  I              ]          [ -B_0             ]
-    #   [       -A_1  I        ] @ dx  +  [       -B_1       ] @ d_omega  = 0
-    #   [             ...  ... ]          [             ...  ]
-    next_state = sp.kron(sp.eye(N, N + 1, k=1), sp.eye(nx))
-    current_state = sp.hstack([sp.block_diag(A), sp.csr_matrix((N * nx, nx))])
-    minus_B = -sp.block_diag(B, format="csr")
-    mpc.addConstr(linear(next_state - current_state, minus_B @ sp.diags(omega_from_u.ravel()),
-                         minus_B @ sp.diags(omega_from_z.ravel())) == 0)
-
-    #Costs
-    cost = 0
-    for steps, rows, c, weights in qp.costs:
-        Mx, Mu, Mz = stacked(steps, rows, N)
-        Mx, Mu = fold(Mx, Mu)
-        cost += stacked_squared_error(mpc, weights, Mx, dx, Mu, v, c, Mz, z)
-
-    #Constraints, each side only where it's finite; soft ones through one slack per row with an L1 cost
-    for steps, rows, lower, upper, active, slack_weight in qp.constraints.values():
-        if not np.any(active):
-            continue
-        Mx, Mu, Mz = stacked(steps[active], rows[active], N)
-        lower, upper = lower[active], upper[active]
-        slack = None
-        if slack_weight > 0:
-            slack = mpc.addMVar(len(lower), lb=0)
-            cost += slack_weight * slack.sum()
-        for bound, sign in [(upper, 1.0), (lower, -1.0)]:
-            rows = np.flatnonzero(np.isfinite(bound))
-            if len(rows) == 0:
-                continue
-            expression = sign * linear(Mx[rows], Mu[rows], Mz[rows])
-            if slack is not None:
-                expression = expression - sp.csr_matrix((np.ones(len(rows)), (np.arange(len(rows)), rows)),
-                                                        shape=(len(rows), len(lower))) @ slack
-            mpc.addConstr(expression <= sign * bound[rows])
-
-    mpc.setObjective(cost, GRB.MINIMIZE)
-
-    growth = [A[k] + B[k] @ gains[k] for k in range(N)] if PRESTABILIZE else A
-    solve_start = timer()
-    last_timing["qp_setup"] = solve_start - setup_start
-    try:
-        solve_qp(mpc, growth, "closed-loop A+BK" if PRESTABILIZE else "A")
-    except gp.GurobiError as error:
-        log_event("solver_error", f"{error} - using the shifted previous plan")
-        return None
-    finally:
-        last_timing["qp_solve"] = timer() - solve_start
-
-    if mpc.Status == GRB.SUBOPTIMAL:
-        log_event("solve_suboptimal", "using it anyway")
-    elif mpc.Status != GRB.OPTIMAL:
-        log_event("solve_failed", f"status {mpc.Status} - using the shifted previous plan")
-        return None
-    return stage_solution(dx.X.reshape(N + 1, nx), (K_big @ dx.X + v.X).reshape(N, nu), z.X.reshape(N, nu))
-
+    return input_sequence, planned_outputs
 
 
 #---------------------------------- HPIPM ----------------------------------------
 #HPIPM's state at step k is the first 26 entries of xi_k, [dx_k, z_k, du_{k-1}] (the last input is carried as a state
 #so the input change only involves one step), and its input is du_k. Step 0's state is known (all zeros: no deviation
 #yet, the motors' speeds now are known, the input now is known), so it's eliminated and step 0 only has the input.
-#HPIPM's stopping tolerances are absolute, so everything in rad/s (the input, the lag state, the previous input) is
-#divided by HPIPM_INPUT_SCALE inside HPIPM: in rad/s the input cost's curvature is ~1e-2 against ~1e6 for the
-#stiffest state costs, and the solver can't reach its tolerances across that range.
-HPIPM_INPUT_SCALE = INPUT_TOLERANCE
+#HPIPM's stopping tolerances are absolute, so the inputs (and previous inputs) are divided by COMMAND_TOLERANCE and the
+#motor lag state (rad/s) by HPIPM_LAG_SCALE inside HPIPM, which keeps the curvatures it sees in a range it can resolve.
+HPIPM_LAG_SCALE = 100.0
 HPIPM_STATE_SIZE = 26
 
 #HPIPM's problem, solution and solver objects, kept between MPC steps. They only depend on the problem's size (the
@@ -1358,18 +778,18 @@ HPIPM_STATE_SIZE = 26
 #they're made on the first step and each step after only passes in the new numbers.
 hpipm_objects = {}
 
-#How HPIPM solves (the run file sets these):
-#   HPIPM_MODE: "robust" (the default), "balance", "speed" or "speed_abs", HPIPM's presets for its interior point
-#     method (robust is the most careful about ill-conditioned steps; speed takes cheaper ones)
-#   HPIPM_PARTIAL_CONDENSING: 0 for off, or the number of blocks to condense the horizon into (e.g. 5: 25 steps become
-#     5 blocks of 5). Each block's inputs are stacked and its states eliminated, so the solver runs a shorter
+#How HPIPM solves:
+#   HPIPM_MODE: "robust", "balance", "speed" or "speed_abs", HPIPM's presets for its interior point method (robust is
+#     the most careful about ill-conditioned steps; speed takes cheaper ones)
+#   HPIPM_PARTIAL_CONDENSING: 0 for off, or the number of blocks to condense the horizon into (e.g. 5: 20 steps become
+#     5 blocks of 4). Each block's inputs are stacked and its states eliminated, so the solver runs a shorter
 #     recursion on bigger matrices, which suits the blocked linear algebra better. Same QP, same solution
 #   HPIPM_WARM_START: start each solve from the last one's solution (inputs, states and multipliers). The QP is in
 #     deviations from the shifted previous plan, so the last solution is close; mostly the multipliers carry over
 #Whatever these are, a solve that fails is retried once from a cold start in robust mode before giving up.
-HPIPM_MODE = "robust"
-HPIPM_PARTIAL_CONDENSING = 0
-HPIPM_WARM_START = False
+HPIPM_MODE = "speed"
+HPIPM_PARTIAL_CONDENSING = 5
+HPIPM_WARM_START = True
 HPIPM_MODES = dict(speed_abs=0, speed=1, balance=2, robust=3)
 
 
@@ -1541,7 +961,7 @@ def hpipm_setup(N, constraint_counts, soft_rows):
     if key in hpipm_objects:
         return hpipm_objects[key]
     if hpipm_ocp_qp_dim is None:
-        raise ImportError("QP_SOLVER = 'hpipm' needs hpipm_python (see install_hpipm.sh)")
+        raise ImportError("the MPC needs hpipm_python (see install_hpipm.sh)")
     try:
         dim = hpipm_ocp_qp_dim(N)
     except OSError as error:
@@ -1585,11 +1005,11 @@ def by_step(steps, N):
 #Returns each step's xi_k, or None if the solve failed
 def solve_hpipm(qp, N, dynamics, du_lower, du_upper, input_scale):
     #dynamics: (A, B, omega_from_u, omega_from_z, z_from_u, lag_end, rotor_from_dx, rotor_from_du), see
-    #mpc_control_batched (the last two None for rotor commands); input_scale (4,): what the inputs (and the previous inputs) are divided by inside HPIPM
+    #mpc_control_batched; input_scale (4,): what the inputs (and the previous inputs) are divided by inside HPIPM
     setup_start = timer()
     A, B, omega_from_u, omega_from_z, z_from_u, lag_end, rotor_from_dx, rotor_from_du = dynamics
     nu, ns = INPUT_SIZE, HPIPM_STATE_SIZE
-    column_scale = np.concatenate([np.ones(18), np.full(nu, HPIPM_INPUT_SCALE), input_scale, input_scale])
+    column_scale = np.concatenate([np.ones(18), np.full(nu, HPIPM_LAG_SCALE), input_scale, input_scale])
     state_scale = column_scale[:ns]
 
     #All cost rows and all constraint rows, in HPIPM's scaled coordinates, grouped by step
@@ -1611,9 +1031,8 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper, input_scale):
 
     calls, solver, problem, solution = hpipm_setup(N, [len(rows) for rows in constraint_by_step], soft_rows)
 
-    #Dynamics, with the rotor commands' change d_rotor = rotor_from_dx dx + rotor_from_du du (du itself for rotor
-    #commands): dx_{k+1} = A dx + B (omega_u d_rotor + omega_z z),  z_{k+1} = end z + z_from_u d_rotor,
-    #previous input = du
+    #Dynamics, with the rotor commands' change d_rotor = rotor_from_dx dx + rotor_from_du du:
+    #dx_{k+1} = A dx + B (omega_u d_rotor + omega_z z),  z_{k+1} = end z + z_from_u d_rotor,  previous input = du
     B_rotor = np.array(B) * omega_from_u[:, None, :]
     state_matrix = np.zeros((N, ns, ns))
     state_matrix[:, DX, DX] = A
@@ -1621,14 +1040,10 @@ def solve_hpipm(qp, N, dynamics, du_lower, du_upper, input_scale):
     state_matrix[:, Z, Z] = lag_end * np.eye(nu)
     input_matrix = np.zeros((N, ns, nu))
     input_matrix[:, PREVIOUS_DU] = np.eye(nu)
-    if rotor_from_dx is None:
-        input_matrix[:, DX] = B_rotor
-        input_matrix[:, Z] = z_from_u[:, :, None] * np.eye(nu)
-    else:
-        state_matrix[:, DX, DX] += B_rotor @ rotor_from_dx
-        state_matrix[:, Z, DX] = z_from_u[:, :, None] * rotor_from_dx
-        input_matrix[:, DX] = B_rotor @ rotor_from_du
-        input_matrix[:, Z] = z_from_u[:, :, None] * rotor_from_du
+    state_matrix[:, DX, DX] += B_rotor @ rotor_from_dx
+    state_matrix[:, Z, DX] = z_from_u[:, :, None] * rotor_from_dx
+    input_matrix[:, DX] = B_rotor @ rotor_from_du
+    input_matrix[:, Z] = z_from_u[:, :, None] * rotor_from_du
     state_matrix *= state_scale / state_scale[:, None]
     input_matrix *= input_scale / state_scale[:, None]
     #Costs: sum w (row xi + c)^2 = xi^T (2 R^T W R) xi / 2 + (2 R^T W c)^T xi + const, per step
