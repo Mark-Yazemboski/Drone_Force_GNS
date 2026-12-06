@@ -38,11 +38,15 @@ warnings.filterwarnings("ignore", message=".*np.chararray.*")
 #==================================== SETTINGS ====================================
 
 RUN_NAME = "Baseline"
-SEED = 1234                         #None = a random seed (printed and saved, so the run can be repeated)
+
+#None = a random seed (printed and saved, so the run can be repeated)
+SEED = 1234
 
 #Reference trajectory: "push", "line_horizontal", "line_vertical" or "circle"
 SCENARIO = "line_vertical"
-PUSH_FORCE = 1.0                    #N, reference normal force while in contact
+
+#N, reference normal force while in contact
+PUSH_FORCE = 1.0
 
 #Environment (drawn from these ranges with the seed)
 WIND_RANGE = (0.0, 0.0)             #m/s, constant horizontal wind in a random direction (the model was trained on 0-5)
@@ -67,8 +71,10 @@ FRICTION_SCALE = 1.0
 
 #Yaw-limited normal force (yaw_force_limit.py): the reference F_n is lowered while the pad slides sideways, so the
 #friction's yaw torque takes at most this share of the most yaw the rotors can make (None = off). Without it a 1 N
-#sideways slide needs ~94% of it, and 3 of 6 horizontal / circle runs lost yaw control; with 0.8, 6 of 6 were clean.
-YAW_FORCE_LIMIT = 0.8
+#sideways slide needs ~94% of it, and 3 of 6 horizontal / circle runs lost yaw control. 0.7 leaves room for the actual
+#normal force running 30-40% above the reference step to step: at 0.8 those spikes ran yaw out on wind circle 42, at
+#0.7 it was clean (yaw use 95th percentile 0.86).
+YAW_FORCE_LIMIT = 0.7
 
 #==================================================================================
 

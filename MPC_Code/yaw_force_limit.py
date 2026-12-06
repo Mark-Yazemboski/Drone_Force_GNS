@@ -42,13 +42,13 @@ def max_yaw_torque(cfg, rotor_limits):
 
 class YawForceLimit:
 
-    def __init__(self, cfg, pad_offset, wall_normal, rotor_limits, fraction=0.8, min_force=0.4, slide_speed=0.02):
+    def __init__(self, cfg, pad_offset, wall_normal, rotor_limits, fraction=0.7, min_force=0.4, slide_speed=0.02):
         #cfg: the drone config (mass, gravity, rotor geometry, k_f, k_m)
         #pad_offset: the pad from the COM, body frame, m
         #wall_normal: unit wall normal (world)
         #rotor_limits: (min, max) rotor speed, rad/s
-        #fraction: share of the maximum yaw torque the slide's friction may take (0.8 leaves 20% for corrections; the
-        #clean runs used 5-10%)
+        #fraction: share of the maximum yaw torque the slide's friction may take (0.7 leaves 30% for corrections and
+        #for the actual F_n running 30-40% above the reference)
         #min_force: lowest reference F_n the cap goes to, N (keeps contact, and stays above the friction estimator's
         #0.3 N contact threshold)
         #slide_speed: reference pad speed along the wall at which the full slide counts, m/s
