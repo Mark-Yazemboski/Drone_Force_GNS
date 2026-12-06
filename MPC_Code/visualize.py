@@ -238,7 +238,7 @@ def plot_tracking(times, state_history, reference, pad_offset, wall_normal, wall
     #Pad position: out of the wall (normal), along the wall (horizontal), up the wall (vertical)
     labels = ["normal (cm)", "along (cm)", "up (cm)"]
     for i in range(3):
-        axes[i].plot(times, reference_wall[:, i], color=REFERENCE_COLOR, linestyle="--", label="reference")
+        axes[i].plot(times, reference_wall[:, i], color=REFERENCE_COLOR, linestyle="--", zorder=4, label="reference")
         axes[i].plot(times, actual_wall[:, i], color=ACTUAL_COLOR, label="actual")
         axes[i].set_ylabel(labels[i])
     axes[0].axhline(0.0, color="black", linewidth=0.6)      # wall surface
@@ -269,9 +269,9 @@ def plot_tracking(times, state_history, reference, pad_offset, wall_normal, wall
 
     #Normal force: reference, MuJoCo, and what the model predicted
     ax = axes[0]
-    ax.plot(times, reference["normal_force"], color=REFERENCE_COLOR, linestyle="--", label="reference")
+    ax.plot(times, reference["normal_force"], color=REFERENCE_COLOR, linestyle="--", zorder=4, label="reference")
     if used_reference_force_history is not None and np.any(used_reference_force_history < reference["normal_force"] - 1e-6):
-        ax.plot(times, used_reference_force_history, color=REFERENCE_COLOR, linewidth=1.0, alpha=0.6,
+        ax.plot(times, used_reference_force_history, color=REFERENCE_COLOR, linewidth=1.0, alpha=0.8, zorder=5,
                 label="reference, yaw limited")
     if normal_force_history is not None:
         ax.plot(times, normal_force_history, color=ACTUAL_COLOR, label="MuJoCo")
