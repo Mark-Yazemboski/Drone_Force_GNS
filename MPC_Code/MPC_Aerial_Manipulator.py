@@ -654,6 +654,7 @@ plot_tracking(times, state_vector[:steps_done + 1], trajectory_generator.sample(
               mujoco_friction_history=mujoco_friction_history[:steps_done + 1],
               predicted_friction_history=predicted_friction_history[:steps_done + 1],
               predicted_force_history=predicted_force_history[:steps_done + 1],
+              used_reference_force_history=used_reference_force_history[:steps_done + 1],
               model_pad_distance_history=model_pad_distance_history[:steps_done + 1],
               contact_d0=float(MPC_GATE_D0),
               input_history=rotor_speed_history[:steps_done + 1] if rates_input else input_vector[:steps_done + 1],
