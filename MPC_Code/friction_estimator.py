@@ -22,6 +22,10 @@ When it updates:
     - Off the wall, the residual is all the model's non-friction error (thrust, aero). It's averaged there as a bias
       and taken out of the residual in contact, so that error doesn't end up in theta.
 
+It also tracks the friction coefficient the model predicts while sliding (learned friction / normal force), so
+friction_coefficient = theta x that is the friction the MPC plans with, for anything sized by mu (the yaw-limited
+normal force). Before the first slide it's the model's learned mu.
+
 update() is split from start() so the run file can hand it the step's data first and run it while the CPU waits on
 the GPU (it's one CPU model step, ~5 ms).
 """
@@ -72,6 +76,7 @@ class FrictionScaleEstimator:
         self.bias = np.zeros(6)
         self.unexplained_scale = None   #the usual size of the residual off the direction of g (running RMS)
         self.contact_steps = 0
+        self.model_mu = model.friction_mu   #the model's sliding friction / normal force, averaged while sliding
         self.updated = False        #whether the last update changed theta (sliding), for the logs
         self.pending = None
         model.set_friction_scale(self.theta)
@@ -129,15 +134,23 @@ class FrictionScaleEstimator:
             self.unexplained_scale = np.sqrt(self.forget * self.unexplained_scale ** 2
                                              + (1.0 - self.forget) * min(unexplained, cutoff) ** 2)
             if unexplained < cutoff:
+                first_slide = self.sum_gg == 0.0
                 self.sum_gg = self.forget * self.sum_gg + gg
                 self.sum_gy = self.forget * self.sum_gy + g @ y
                 fit = (self.sum_gy + self.prior_weight * self.initial) / (self.sum_gg + self.prior_weight)
                 fit = np.clip(fit, self.theta - self.max_step, self.theta + self.max_step)
                 self.theta = float(np.clip(fit, *self.limits))
+                model_mu = np.linalg.norm(g[:3]) / normal_force
+                self.model_mu = model_mu if first_slide else self.forget * self.model_mu + (1.0 - self.forget) * model_mu
                 self.updated = True
 
         model.set_friction_scale(self.theta)
         return self.theta
+
+    @property
+    def friction_coefficient(self):
+        #The friction coefficient the MPC plans with: theta x the model's
+        return self.theta * self.model_mu
 
     def pad_slide_speed(self, state):
         #The pad's speed along the wall, m/s

@@ -16,6 +16,7 @@ import warnings
 from MPC_controller import open_event_log, set_log_step, log_event, motor_step, motor_effective_speeds, motor_lag_factors
 from inner_loop import InnerLoop, InnerLoopConfig
 from friction_estimator import FrictionScaleEstimator
+from yaw_force_limit import YawForceLimit
 import MPC_controller
 from utilities import quat_to_rot_matrix_np
 
@@ -111,6 +112,18 @@ FRICTION_ESTIMATOR = dict(time_constant=1.0, max_rate=1.0, limits=(0.5, 2.0), pr
                           bias_time_constant=0.5, saturation_margin=0.03, outlier_factor=3.0,
                           min_slide_speed=0.02, min_normal_force=0.3, settle_steps=3, off_wall_gap=0.01)
 
+#Yaw-limited normal force (yaw_force_limit.py): sliding along the wall, the friction at the pad is a yaw torque. The
+#most yaw torque the drone can make at hover comes from its geometry and rotor limits (on the UA quad ~0.18 N m, yaw
+#from rotor drag only, and the forward COM costs some of it). A 1 N horizontal slide needs ~94% of that; the sweep's
+#failures (circle 7 / 1234, horizontal 1234) drifted off with the rotors at ~100% of it and nothing left to correct
+#with. The reference F_n is lowered over the horizon so the slide's friction takes at most YAW_FORCE_LIMIT of that
+#maximum (None = off); the friction is the model's times the friction estimator's scale. 0.8 leaves 20% for
+#corrections (clean runs used 5-10%) and caps a 1 N horizontal slide at ~0.86 N.
+#   MIN_REFERENCE_FORCE: the cap never lowers the reference below this, N (keeps contact, and stays above the friction
+#                        estimator's 0.3 N contact threshold)
+YAW_FORCE_LIMIT = 0.8
+MIN_REFERENCE_FORCE = 0.4
+
 #WALL_FRICTION: MuJoCo's friction coefficient (pad and wall); the model was trained at 0.4. Change it only to test the
 #controller on a wall the model doesn't know (0.25 / 0.6), and set it back to 0.4 after.
 WALL_FRICTION = 0.4
@@ -165,6 +178,7 @@ def save_run_data(steps_done):
              predicted_friction=predicted_friction_history[:steps_done + 1],
              friction_scale=friction_scale_history[:steps_done + 1],
              friction_estimate_updated=friction_estimate_updated[:steps_done + 1],
+             used_reference_force=used_reference_force_history[:steps_done + 1],
              rotor_speeds=rotor_speed_history[:steps_done + 1],
              control_input=CONTROL_INPUT,
              planned_outputs=planned_output_history[:steps_done + 1],
@@ -296,6 +310,13 @@ if ESTIMATE_FRICTION:
     friction_estimator = FrictionScaleEstimator(model_cpu, (MOTOR_MIN, MOTOR_MAX), initial=FRICTION_MARGIN,
                                                 **FRICTION_ESTIMATOR)
 
+#The yaw limit on the reference normal force
+yaw_force_limit = None
+if YAW_FORCE_LIMIT is not None:
+    yaw_force_limit = YawForceLimit(model.cfg, model.pad_offset.cpu().numpy(), wall_normal_vector, (MOTOR_MIN, MOTOR_MAX),
+                                    fraction=YAW_FORCE_LIMIT, min_force=MIN_REFERENCE_FORCE)
+    print(f"yaw limit: max yaw torque at hover {yaw_force_limit.max_yaw_torque:.3f} N m, pad lever {yaw_force_limit.lever:.3f} m")
+
 #The simulation steps once per MPC step. The sim records the pose for its finite-difference velocities once per
 #model step (model.dt), so a sim step shorter than the MPC step would hand the MPC a state up to one sim step old.
 simulation_dt = MPC_dt
@@ -310,6 +331,7 @@ settings = dict(
     simulation_dt=simulation_dt, MPC_dt_multiple=MPC_dt_multiple, horizon_length=Horizon_length,
     control_input=CONTROL_INPUT, rate_gain=list(RATE_GAIN), inner_loop_dt=INNER_LOOP_DT, friction_margin=FRICTION_MARGIN,
     estimate_friction=ESTIMATE_FRICTION, friction_estimator=FRICTION_ESTIMATOR, wall_friction=WALL_FRICTION,
+    yaw_force_limit=YAW_FORCE_LIMIT, min_reference_force=MIN_REFERENCE_FORCE,
     command_tolerance=MPC_controller.COMMAND_TOLERANCE.tolist(),
     command_change_tolerance=MPC_controller.COMMAND_CHANGE_TOLERANCE.tolist(),
     command_change_limit=MPC_controller.COMMAND_CHANGE_LIMIT.tolist(),
@@ -378,6 +400,9 @@ predicted_friction_history = np.full((len(t) + 1, 3), np.nan)
 #The friction scale the MPC planned with at each step, and whether the estimator updated it there (pad sliding)
 friction_scale_history = np.full(len(t) + 1, float(FRICTION_MARGIN))
 friction_estimate_updated = np.zeros(len(t) + 1, dtype=bool)
+
+#The reference normal force the MPC tracked at each step (after the yaw limit)
+used_reference_force_history = np.full(len(t) + 1, np.nan)
 
 #What the QP planned at each MPC step: the predicted outputs over the whole horizon (for the plan plots)
 planned_output_history = np.full((len(t) + 1, Horizon_length + 1, 17), np.nan, dtype=np.float32)
@@ -480,6 +505,10 @@ for time_step in t:
         
         #Obtains the reference trajectory window for the current MPC update
         reference_window = trajectory_generator.get_reference_window(time_step, MPC_dt, Horizon_length)
+        if yaw_force_limit is not None:
+            yaw_force_limit.apply(reference_window, friction_estimator.friction_coefficient if friction_estimator
+                                  else model.friction_mu * FRICTION_MARGIN)
+        used_reference_force_history[time_step_index] = reference_window["normal_force"][0]
 
         #Rolls out the previous input sequence moved by one timestep, with the last input repeated at the end
         rollout_input_sequence = np.array(list(input_sequence[1:]) + [input_sequence[-1]])
