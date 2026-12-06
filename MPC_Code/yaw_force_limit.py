@@ -11,6 +11,10 @@ rotor differentials). So for every step of the horizon, the reference F_n is low
 what keeps the slide's yaw torque at `fraction` of the maximum, never below `min_force`. mu is the friction
 coefficient the MPC currently plans with (the friction estimator's), so a grippier wall lowers the cap on its own.
 
+That mu is also the feedback half: the friction estimator compares the yaw torque the rotors actually spend while
+sliding with what this cap's formula expects, and raises its mu by that ratio when the rotors spend more (a wrong mu,
+wind, anything the model misses), so the cap lands on `fraction` of the real yaw authority, not the predicted one.
+
 The slide's horizontal share ramps in from zero over the first `slide_speed` m/s of reference pad speed, so the cap
 comes on smoothly as a slide starts instead of stepping.
 """
@@ -19,6 +23,21 @@ import numpy as np
 from scipy.optimize import linprog
 
 from inner_loop import allocation_matrix
+
+
+def max_yaw_torque(cfg, rotor_limits):
+    #The most yaw torque at hover, N m: rotor thrusts within their limits making the hover force and no roll or pitch
+    #torque, with yaw as large as it goes (the smaller of the two directions)
+    wrench = allocation_matrix(cfg)
+    thrust_limits = (cfg.k_f * rotor_limits[0] ** 2, cfg.k_f * rotor_limits[1] ** 2)
+    hover = np.array([0.0, 0.0, cfg.mass * cfg.gravity, 0.0, 0.0])
+    yaw = []
+    for sign in (1.0, -1.0):
+        result = linprog(-sign * wrench[5], A_eq=wrench[:5], b_eq=hover, bounds=[thrust_limits] * wrench.shape[1])
+        if not result.success:
+            raise ValueError(f"can't hover within the rotor limits: {result.message}")
+        yaw.append(sign * wrench[5] @ result.x)
+    return min(yaw)
 
 
 class YawForceLimit:
@@ -35,18 +54,7 @@ class YawForceLimit:
         #slide_speed: reference pad speed along the wall at which the full slide counts, m/s
         self.fraction, self.min_force, self.slide_speed = fraction, min_force, slide_speed
 
-        #The most yaw torque at hover: rotor thrusts within their limits making the hover force and no roll or pitch
-        #torque, with yaw as large as it goes (the smaller of the two directions)
-        wrench = allocation_matrix(cfg)
-        thrust_limits = (cfg.k_f * rotor_limits[0] ** 2, cfg.k_f * rotor_limits[1] ** 2)
-        hover = np.array([0.0, 0.0, cfg.mass * cfg.gravity, 0.0, 0.0])
-        yaw = []
-        for sign in (1.0, -1.0):
-            result = linprog(-sign * wrench[5], A_eq=wrench[:5], b_eq=hover, bounds=[thrust_limits] * wrench.shape[1])
-            if not result.success:
-                raise ValueError(f"can't hover within the rotor limits: {result.message}")
-            yaw.append(sign * wrench[5] @ result.x)
-        self.max_yaw_torque = min(yaw)
+        self.max_yaw_torque = max_yaw_torque(cfg, rotor_limits)
 
         #Lever arm of a horizontal friction force about the vertical: the pad's horizontal distance from the COM
         self.lever = float(np.linalg.norm(np.asarray(pad_offset)[:2]))
