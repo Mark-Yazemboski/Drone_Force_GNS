@@ -33,7 +33,7 @@ import torch
 class FrictionScaleEstimator:
 
     def __init__(self, model, rotor_limits, initial=1.0, time_constant=1.0, bias_time_constant=0.5, prior_weight=0.3,
-                 limits=(0.5, 2.0), max_rate=0.2, saturation_margin=0.03, outlier_factor=3.0, min_slide_speed=0.02,
+                 limits=(0.5, 2.0), max_rate=1.0, saturation_margin=0.03, outlier_factor=3.0, min_slide_speed=0.02,
                  min_normal_force=0.3, settle_steps=3, off_wall_gap=0.01):
         #model: the CPU model (its friction scale is set to theta after each update)
         #rotor_limits: (min, max) rotor speed, rad/s
@@ -121,9 +121,14 @@ class FrictionScaleEstimator:
             y = residual - self.bias + scale_used * g
             gg = g @ g + 1e-9
             unexplained = np.linalg.norm(y - (g @ y) / gg * g)
-            if self.unexplained_scale is None or unexplained < self.outlier_factor * self.unexplained_scale:
-                self.unexplained_scale = unexplained if self.unexplained_scale is None else \
-                    np.sqrt(self.forget * self.unexplained_scale ** 2 + (1.0 - self.forget) * unexplained ** 2)
+            if self.unexplained_scale is None:
+                self.unexplained_scale = max(unexplained, np.sqrt(gg))
+            cutoff = self.outlier_factor * self.unexplained_scale
+            #The usual size follows every step, an outlier counted at the cutoff: a lasting rise in the residual (a
+            #sticking pad, a stiffer wall) raises it in ~0.2 s instead of locking the estimator out for good
+            self.unexplained_scale = np.sqrt(self.forget * self.unexplained_scale ** 2
+                                             + (1.0 - self.forget) * min(unexplained, cutoff) ** 2)
+            if unexplained < cutoff:
                 self.sum_gg = self.forget * self.sum_gg + gg
                 self.sum_gy = self.forget * self.sum_gy + g @ y
                 fit = (self.sum_gy + self.prior_weight * self.initial) / (self.sum_gg + self.prior_weight)

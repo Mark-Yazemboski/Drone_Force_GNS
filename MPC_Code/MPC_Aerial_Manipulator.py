@@ -105,7 +105,7 @@ INNER_LOOP_DT = 0.002
 #   FRICTION_ESTIMATOR: the estimator's settings (see friction_estimator.py)
 FRICTION_MARGIN = 1.0
 ESTIMATE_FRICTION = False
-FRICTION_ESTIMATOR = dict(time_constant=1.0, max_rate=0.5, limits=(0.5, 2.0), prior_weight=0.3,
+FRICTION_ESTIMATOR = dict(time_constant=1.0, max_rate=1.0, limits=(0.5, 2.0), prior_weight=0.3,
                           bias_time_constant=0.5, saturation_margin=0.03, outlier_factor=3.0,
                           min_slide_speed=0.02, min_normal_force=0.3, settle_steps=3, off_wall_gap=0.01)
 
