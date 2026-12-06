@@ -98,15 +98,20 @@ INNER_LOOP_DT = 0.002
 #Friction scale: the MPC plans with the model's friction (contact forces along the wall) scaled by this, and sizes the
 #push with mu scaled by it too. The model learned mu ~0.32-0.35 against MuJoCo's 0.40, so its friction ran 10% low to 5%
 #high; sliding sideways on the quad needs ~all its yaw torque, so a plan with too little friction thinks it has yaw to
-#spare when it doesn't. Fixed margins, horizontal seeds 7 / 42 / 1234: 1.0 ran away on 1234, 1.10 crashed 7 after the
-#slide, 1.15 was clean on all three (but yawed 16 deg on 42).
+#spare when it doesn't. With the force tolerance at 0.3 N, a fixed 1.0 is clean on horizontal seeds 7 / 42 / 1234
+#(pad RMS 2-4 mm), and the estimator settles at ~0.93-1.05 from starts of 0.9, 1.0 and 1.3.
 #   ESTIMATE_FRICTION: True = estimate the scale online from the measured motion while the pad slides
 #                      (friction_estimator.py), starting from FRICTION_MARGIN; False = FRICTION_MARGIN, fixed
 #   FRICTION_ESTIMATOR: the estimator's settings (see friction_estimator.py)
 FRICTION_MARGIN = 1.0
-ESTIMATE_FRICTION = True
-FRICTION_ESTIMATOR = dict(time_constant=0.3, bias_time_constant=0.5, prior_weight=0.3, limits=(0.7, 1.5),
+ESTIMATE_FRICTION = False
+FRICTION_ESTIMATOR = dict(time_constant=1.0, max_rate=0.5, limits=(0.5, 2.0), prior_weight=0.3,
+                          bias_time_constant=0.5, saturation_margin=0.03, outlier_factor=3.0,
                           min_slide_speed=0.02, min_normal_force=0.3, settle_steps=3, off_wall_gap=0.01)
+
+#WALL_FRICTION: MuJoCo's friction coefficient (pad and wall); the model was trained at 0.4. Change it only to test the
+#controller on a wall the model doesn't know (0.25 / 0.6), and set it back to 0.4 after.
+WALL_FRICTION = 0.4
 
 #Contact tuning (overrides MPC_controller's defaults, so different values can run side by side; see MPC_controller.py)
 #   NORMAL_FORCE_WEIGHT: 1 / tolerance^2 on the normal force
@@ -256,7 +261,8 @@ trajectory_time_length, reference_trajectory = trajectory_generator.generate_tra
 #Assuming you have a mujoco model file and a mujoco simulation object
 #The motor time constant comes from the controller, so the MPC's motor model and the sim always match
 #(for a no-lag test, set MOTOR_TAU = 0.001 in MPC_controller.py, not 0: the sim needs a time constant above 0)
-sim = MujocoDroneSim(model.cfg, wall_normal_vector, wall_center_point, wind_vector, motor_tau=MPC_controller.MOTOR_TAU, show_viewer=False)
+sim = MujocoDroneSim(model.cfg, wall_normal_vector, wall_center_point, wind_vector, motor_tau=MPC_controller.MOTOR_TAU,
+                     friction=WALL_FRICTION, show_viewer=False)
 state_vector_current = sim.reset(trajectory_generator.initial_state, hover_input)
 
 
@@ -285,7 +291,8 @@ if rates_input:
 friction_estimator = None
 if ESTIMATE_FRICTION:
     assert MPC_dt_multiple == 1, "the friction estimator compares one model step with one MPC step"
-    friction_estimator = FrictionScaleEstimator(model_cpu, initial=FRICTION_MARGIN, **FRICTION_ESTIMATOR)
+    friction_estimator = FrictionScaleEstimator(model_cpu, (MOTOR_MIN, MOTOR_MAX), initial=FRICTION_MARGIN,
+                                                **FRICTION_ESTIMATOR)
 
 #The simulation steps once per MPC step. The sim records the pose for its finite-difference velocities once per
 #model step (model.dt), so a sim step shorter than the MPC step would hand the MPC a state up to one sim step old.
@@ -300,7 +307,7 @@ settings = dict(
     model_path=str(Trained_model_path), contact_cutoff_gap=CONTACT_CUTOFF_GAP,
     simulation_dt=simulation_dt, MPC_dt_multiple=MPC_dt_multiple, horizon_length=Horizon_length,
     control_input=CONTROL_INPUT, rate_gain=list(RATE_GAIN), inner_loop_dt=INNER_LOOP_DT, friction_margin=FRICTION_MARGIN,
-    estimate_friction=ESTIMATE_FRICTION, friction_estimator=FRICTION_ESTIMATOR,
+    estimate_friction=ESTIMATE_FRICTION, friction_estimator=FRICTION_ESTIMATOR, wall_friction=WALL_FRICTION,
     command_tolerance=MPC_controller.COMMAND_TOLERANCE.tolist(),
     command_change_tolerance=MPC_controller.COMMAND_CHANGE_TOLERANCE.tolist(),
     command_change_limit=MPC_controller.COMMAND_CHANGE_LIMIT.tolist(),
