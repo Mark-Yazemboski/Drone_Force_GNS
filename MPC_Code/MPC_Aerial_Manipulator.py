@@ -13,6 +13,7 @@ Run (from the MPC folder; HPIPM's and BLASFEO's lib folders on LD_LIBRARY_PATH):
 
 import json
 import os
+import shutil
 import warnings
 from dataclasses import asdict
 from pathlib import Path
@@ -42,8 +43,11 @@ RUN_NAME = "Baseline"
 #None = a random seed (printed and saved, so the run can be repeated)
 SEED = 1234
 
-#Reference trajectory: "push", "line_horizontal", "line_vertical" or "circle"
+#Reference trajectory: "push", "line_horizontal", "line_vertical", "circle", or "drawn" (the path in DRAWN_PATH)
 SCENARIO = "line_vertical"
+
+#For "drawn": the .json saved by draw_trajectory.html (relative to this folder, or a full path)
+DRAWN_PATH = "drawn_path.json"
 
 #N, reference normal force while in contact
 PUSH_FORCE = 1.0
@@ -132,8 +136,13 @@ gate_center = model.cfg.pad_contact_radius + MPC_controller.CONTACT_GATE_MARGIN
 #-------------------- Reference trajectory and simulator ---------------------------------------------
 
 trajectory_generator.set_pad_offset(pad_offset)
-trajectory_time_length, reference_trajectory = trajectory_generator.generate_trajectory(SCENARIO,
-                                                                                        force_range=(PUSH_FORCE, PUSH_FORCE))
+drawn_path = None
+if SCENARIO == "drawn":
+    #A copy goes with the results, so the run can be repeated after the drawing changes
+    drawn_path = Path(__file__).resolve().parent / DRAWN_PATH
+    shutil.copy(drawn_path, RUN_FOLDER / "drawn_path.json")
+trajectory_time_length, reference_trajectory = trajectory_generator.generate_trajectory(
+    SCENARIO, force_range=(PUSH_FORCE, PUSH_FORCE), drawn_path=drawn_path)
 
 hover_input = model.calculate_hover_inputs().cpu().numpy()
 hover_command = np.array([model.cfg.k_f * np.sum(hover_input ** 2), 0.0, 0.0, 0.0])
@@ -168,7 +177,8 @@ model_params = dict(k_f=model.motor_kf, mass=model.mass, gravity=float(model.cfg
 controller_settings = {name: (value.tolist() if isinstance(value, np.ndarray) else value)
                        for name, value in vars(MPC_controller).items()
                        if name.isupper() and isinstance(value, (int, float, str, bool, np.ndarray))}
-settings = dict(name=RUN_NAME, seed=SEED, scenario=SCENARIO, push_force=PUSH_FORCE, wind_range=list(WIND_RANGE),
+settings = dict(name=RUN_NAME, seed=SEED, scenario=SCENARIO, drawn_path=str(drawn_path) if drawn_path else None,
+                push_force=PUSH_FORCE, wind_range=list(WIND_RANGE),
                 wall_yaw_range=list(WALL_YAW_RANGE), wall_friction=WALL_FRICTION, horizon_length=HORIZON_LENGTH,
                 model_path=str(MODEL_PATH), estimate_friction=ESTIMATE_FRICTION, friction_scale=FRICTION_SCALE,
                 yaw_force_limit=YAW_FORCE_LIMIT, mpc_dt=MPC_dt, inner_loop=asdict(inner_loop_config),

@@ -7,18 +7,20 @@ Per run (all over the phase where the reference wants contact, unless noted):
     contact         share of the time the reference asks for force that the pad is touching the wall (%)
     touch delay     first touch minus the start of the reference force ramp (s)
     release delay   time after the contact phase ends until the pad leaves the wall for good (s)
-    solver          failed solves / numeric retries / suboptimal solves, from events.csv
+    solver          failed solves / retries / suboptimal solves, from events.csv next to run_data.npz ("-" without
+                    one)
     MPC time        median / max time of one MPC update (ms), and the share of updates that fit in one MPC step
                     (real time); runs saved before the timing was recorded show "-". The first MPC update
                     (torch.compile) is left out. A breakdown by part is printed after the tables.
 
-The trajectory type (push, vertical, horizontal, circle) is read from the reference itself,
-so the folder names don't matter.
+The trajectory type (push, vertical, horizontal, circle) is read from the reference itself, so the folder names
+don't matter; runs of a drawn path (settings.json scenario "drawn") are listed as "drawn".
 
 Run:  python results_table.py MPC_runs/final_*
       python results_table.py MPC_runs/push_1234 MPC_runs/vert_7 ...
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -26,7 +28,7 @@ import numpy as np
 
 
 CONTACT_FORCE = 0.05        #N, MuJoCo normal force above this counts as touching
-TYPE_ORDER = ["push", "vertical", "horizontal", "circle"]
+TYPE_ORDER = ["push", "vertical", "horizontal", "circle", "drawn"]
 #Parts of an MPC update, in order (timing_<name> in run_data.npz), for the breakdown
 TIMING_PARTS = ["reference", "rollout", "outputs_copy", "qp_rows", "qp_setup", "qp_solve", "qp_total", "mpc_total"]
 
@@ -112,38 +114,45 @@ def run_metrics(run_folder):
     else:
         release_delay = times[still_touching[-1] + 1] - contact_end
 
-    #Solver events
+    #Drawn paths (draw_trajectory.html) are their own type; the rest are read from the reference
+    settings_path = run_folder / "settings.json"
+    scenario = json.loads(settings_path.read_text()).get("scenario") if settings_path.exists() else None
+    kind = "drawn" if scenario == "drawn" else trajectory_type(ref_pad, ref_contact, n)
+
+    #Solver events (None without an events.csv next to the run data: shown as "-")
     events_path = run_folder / "events.csv"
-    events = [line.split(",")[2] for line in events_path.read_text().splitlines()[1:]] if events_path.exists() else []
+    events = [line.split(",")[2] for line in events_path.read_text().splitlines()[1:]] if events_path.exists() else None
+    count = lambda names: None if events is None else sum(e in names for e in events)
 
     return dict(
         name=run_folder.name,
         seed=int(data["seed"]) if "seed" in data else -1,
-        type=trajectory_type(ref_pad, ref_contact, n),
+        type=kind,
         pad_rms=float(np.sqrt(np.mean(pad_error[ref_contact] ** 2))),
         pad_max=float(pad_error[ref_contact].max()),
         force_rms=float(np.sqrt(np.mean((force[ref_contact] - ref_force[ref_contact]) ** 2))),
         contact=100 * float(touching[force_phase].mean()),
         touch_delay=float(touch_delay),
         release_delay=float(release_delay),
-        failed=sum(e in ("solve_failed", "solver_error") for e in events),
-        retries=sum(e == "numeric_retry" for e in events),
-        suboptimal=sum(e == "solve_suboptimal" for e in events),
+        failed=count(("solve_failed", "solver_error")),
+        retries=count(("solve_retry", "numeric_retry")),       #numeric_retry: older runs' name
+        suboptimal=count(("solve_suboptimal",)),
         timing=update_timing(data),
         mpc_dt=float(data["mpc_dt"]),
     )
 
 
 def spread(values, fmt):
-    #"a" if all runs agree, otherwise "min–max"
+    #"a" if all runs agree, otherwise "min--max" (plain ASCII, so any terminal shows it; Typst turns -- into an en dash)
     lo, hi = np.nanmin(values), np.nanmax(values)
-    return format(lo, fmt) if format(lo, fmt) == format(hi, fmt) else f"{lo:{fmt}}–{hi:{fmt}}"
+    return format(lo, fmt) if format(lo, fmt) == format(hi, fmt) else f"{lo:{fmt}}--{hi:{fmt}}"
 
 
 folders = [Path(p) for p in sys.argv[1:] if (Path(p) / "run_data.npz").exists()]
 if not folders:
     sys.exit("No run folders with run_data.npz given. Usage: python results_table.py MPC_runs/final_*")
 rows = [run_metrics(f) for f in folders]
+show = lambda value: "-" if value is None else str(value)
 rows.sort(key=lambda r: (TYPE_ORDER.index(r["type"]), r["seed"]))
 
 #Every run
@@ -162,7 +171,7 @@ for r in rows:
                   f"{100 * np.mean(total <= r['mpc_dt']):9.0f}")
     print(f"{r['name']:>24s} {r['type']:>10s} {r['seed']:5d} | {r['pad_rms']:8.1f} {r['pad_max']:8.1f} "
           f"{r['force_rms']:6.2f} {r['contact']:8.0f} {r['touch_delay']:6.2f} {release:>8s} | "
-          f"{r['failed']:4d} {r['retries']:5d} {r['suboptimal']:6d} | {timing}")
+          f"{show(r['failed']):>4s} {show(r['retries']):>5s} {show(r['suboptimal']):>6s} | {timing}")
 
 #Per trajectory type, as ranges over the seeds
 print("\nSummary (range over seeds):")
@@ -174,11 +183,12 @@ for kind in TYPE_ORDER:
     if not group:
         continue
     get = lambda key: np.array([r[key] for r in group])
+    total = lambda key: show(None if any(r[key] is None for r in group) else sum(r[key] for r in group))
     released = int(np.sum(~np.isnan(get("release_delay"))))
     cells = [spread(get("pad_rms"), ".1f"), spread(get("force_rms"), ".2f"),
              spread(get("contact"), ".0f"), spread(get("touch_delay"), ".2f")]
     print(f"{kind:>10s} {len(group):5d} | {cells[0]:>11s} {cells[1]:>10s} {cells[2]:>10s} {cells[3]:>11s} "
-          f"{released:>4d}/{len(group):<4d} {int(get('failed').sum()):6d} {int(get('retries').sum()):8d}")
+          f"{released:>4d}/{len(group):<4d} {total('failed'):>6s} {total('retries'):>8s}")
     typst_rows.append(f"    [{kind.capitalize()}], [{cells[0]}], [{cells[1]}], [{cells[2]}], "
                       f"[{released}/{len(group)}],")
 

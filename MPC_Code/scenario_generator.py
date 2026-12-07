@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 
 
@@ -130,20 +132,27 @@ class Trajectory_Generator:
 
         return self.make_segment(positions, forces, contact_flags)
 
-    def move_to_wall(self, ref_trajectory, time_range, standoff=0.003):
-        #Smoothly moves the pad straight toward the wall, stopping a few mm IN FRONT of it (standoff).
+    def move_to_wall(self, ref_trajectory, time_range, standoff=0.003, wall_offset=None, max_speed=0.6):
+        #Smoothly moves the pad toward the wall, stopping a few mm IN FRONT of it (standoff).
         #Contact is made by the push ramp, so the approach doesn't slam the pad into the wall.
+        #wall_offset: where on the wall to go, as a world offset along the wall from the point straight in front of
+        #the pad (None = straight in). The move is then slowed if needed so its peak speed stays under max_speed (m/s).
         num_steps = self.steps_for(time_range)
         move_steps = max(int(num_steps * 0.8), 2)
         hold_steps = max(num_steps - move_steps, 1)
 
         ref_pad_position_initial = ref_trajectory["pad_position"][-1]
 
-        #Point on the wall straight in front of the pad, backed off by the standoff
+        #Point on the wall in front of the pad (moved by wall_offset), backed off by the standoff
         distance_to_wall = self.Wall_normal_vector @ (ref_pad_position_initial - self.Wall_center_point)
         ref_pad_position_final = (ref_pad_position_initial
                                   - distance_to_wall * self.Wall_normal_vector
                                   + standoff * self.Wall_normal_vector)
+        if wall_offset is not None:
+            ref_pad_position_final = ref_pad_position_final + wall_offset
+            #A min-jerk move peaks at 1.875 x its average speed
+            distance = np.linalg.norm(ref_pad_position_final - ref_pad_position_initial)
+            move_steps = max(move_steps, int(np.ceil(1.875 * distance / max_speed / self.Ref_traj_dt)) + 1)
 
         #Approach (no contact yet)
         move_positions = self.min_jerk(ref_pad_position_initial, ref_pad_position_final, move_steps)
@@ -251,6 +260,62 @@ class Trajectory_Generator:
 
         return self.make_segment(positions, forces, contact_flags)
 
+    def load_drawn_path(self, drawn_path):
+        #A path drawn with draw_trajectory.html: its slide speed, and all the strokes' points one after the other,
+        #[right, up] in m seen from the drone looking at the wall, from the wall center point. Each point's time and pen
+        #pressure are saved too, unused so far.
+        with open(drawn_path) as file:
+            drawing = json.load(file)
+        points = np.vstack([np.asarray(stroke, dtype=float)[:, :2] for stroke in drawing["strokes"]])
+        return float(drawing.get("slide_speed", 0.08)), points
+
+    def wall_point(self, right, up):
+        #World offset of a point on the wall, right and up as seen from the drone facing the wall
+        #("along" points to the drone's left)
+        return -right * self.wall_direction("along") + up * self.wall_direction("up")
+
+    def follow_drawn_path(self, ref_trajectory, drawn_path, ramp_time=0.3, smoothing=0.01, spacing=0.001):
+        #Slides the pad along a path drawn with draw_trajectory.html, at the push force, starting from where the pad is
+        #(the start of the first stroke: the approach flies there). Between strokes the pad slides straight from the end
+        #of one to the start of the next.
+        #The path is resampled every `spacing` m, smoothed with a moving average `smoothing` m wide (hand jitter, sharp
+        #corners), and flown at the file's slide speed with a trapezoidal speed profile (like slide_line), so how fast
+        #it was drawn doesn't matter.
+        speed, points = self.load_drawn_path(drawn_path)
+        points = points - points[0]
+
+        #Resampled evenly along the path (repeated points dropped first)
+        steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        points = np.vstack([points[:1], points[1:][steps > 1e-6]])
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+        if arc[-1] < 1e-3:
+            raise ValueError(f"{drawn_path}: the drawn path is shorter than 1 mm")
+        even = np.linspace(0.0, arc[-1], max(int(arc[-1] / spacing), 2) + 1)
+        points = np.column_stack([np.interp(even, arc, points[:, i]) for i in range(2)])
+
+        #Smoothed, with the ends held where they are (padded with copies of the end points)
+        half_window = max(int(smoothing / spacing / 2), 1)
+        if len(points) > 2 * half_window + 1:
+            kernel = np.ones(2 * half_window + 1) / (2 * half_window + 1)
+            padded = np.pad(points, ((half_window, half_window), (0, 0)), mode="edge")
+            points = np.column_stack([np.convolve(padded[:, i], kernel, mode="valid") for i in range(2)])
+            points[0] = 0.0
+
+        #Flown at constant speed along the smoothed path
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+        s = self.trapezoid(arc[-1], speed, ramp_time)
+        right = np.interp(s, arc, points[:, 0])
+        up = np.interp(s, arc, points[:, 1])
+
+        #To the world frame
+        ref_pad_position_initial = ref_trajectory["pad_position"][-1]
+        positions = ref_pad_position_initial + self.wall_point(right[:, None], up[:, None])
+
+        forces = np.full(len(positions), self.push_force)
+        contact_flags = np.ones(len(positions))
+
+        return self.make_segment(positions, forces, contact_flags)
+
     def release(self, ref_trajectory, time_range, backoff_distance=0.15):
         #Ramps the force back to zero at the wall, then backs the pad away from the wall
         num_steps = self.steps_for(time_range)
@@ -294,20 +359,30 @@ class Trajectory_Generator:
         self.reference_trajectory = self.make_segment(positions, forces, contact_flags)
         return trajectory_time_length, self.reference_trajectory
 
-    def generate_trajectory(self, scenario="push", force_range=(0.5, 1.0)):
+    def generate_trajectory(self, scenario="push", force_range=(0.5, 1.0), drawn_path=None):
         #Builds the reference for one scenario:
         #   "push"            approach, push, hold the force still, release        (~5-6 s)
         #   "line_horizontal" approach, push, slide sideways along the wall, release (~6-7 s)
         #   "line_vertical"   approach, push, slide up or down the wall, release     (~6-7 s)
         #   "circle"          approach, push, one circle on the wall, release        (~10-14 s)
+        #   "drawn"           fly from in front of the wall center to the first point of the path in drawn_path
+        #                     (draw_trajectory.html), push, follow the path, release
 
         #Initial state of the drone (close to the wall so the approach is short)
         self.initial_state = self.initilize_state(distance_range=[0.3, 0.4], yaw_offset_range=[-np.radians(5), np.radians(5)])
 
+        #A drawn path: the approach flies to the path's first point instead of straight in to the wall center
+        wall_offset = None
+        if scenario == "drawn":
+            if drawn_path is None:
+                raise ValueError('scenario "drawn" needs drawn_path, the .json saved by draw_trajectory.html')
+            wall_offset = self.wall_point(*self.load_drawn_path(drawn_path)[1][0])
+
         #Same start for every scenario: hover, approach, push
         hold_traj = self.hold_mode(time_range=[0.5, 0.5])
         pad_contact_radius = 0.004
-        move_traj = self.move_to_wall(hold_traj, time_range=[1.5, 2.0],standoff = pad_contact_radius + 0.005)
+        move_traj = self.move_to_wall(hold_traj, time_range=[1.5, 2.0], standoff=pad_contact_radius + 0.005,
+                                      wall_offset=wall_offset)
         touch_traj = self.touch_wall(move_traj, duration=0.3, contact_radius=pad_contact_radius)
         push_traj = self.push_ramp(touch_traj, time_range=[0.5, 0.5], force_range=force_range)
         segments = [hold_traj, move_traj, touch_traj, push_traj]
@@ -324,6 +399,11 @@ class Trajectory_Generator:
 
         elif scenario == "circle":
             segments.append(self.draw_circle(segments[-1], time_range=[6.0, 10.0], radius_range=[0.1, 0.2]))
+
+        elif scenario == "drawn":
+            segments.append(self.hold_force(segments[-1], time_range=[0.5, 0.5]))       # settle before sliding
+            segments.append(self.follow_drawn_path(segments[-1], drawn_path))
+            segments.append(self.hold_force(segments[-1], time_range=[0.5, 0.5]))       # settle after stopping
 
         else:
             raise ValueError(f"Unknown scenario: {scenario}")
