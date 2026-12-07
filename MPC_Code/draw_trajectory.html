@@ -9,8 +9,9 @@ Open this file in a browser, draw, and Save: the .json goes next to MPC_Aerial_M
 SCENARIO = "drawn" and DRAWN_PATH set to its name.
 
 The view is the drone's: looking at the wall. The origin is the wall's center point. The drone starts hovering in
-front of it, as in the sweep runs, flies to the first stroke's first point and touches the wall there, follows the
-stroke, and slides straight from the end of one stroke to the start of the next; it stays on the wall until the end.
+front of it, as in the sweep runs, flies to the first stroke's first point and touches the wall there, and follows
+the stroke. Where the pen was lifted, the pad lets go of the wall, backs off 5 cm, and flies to the next stroke's
+first point to touch and push again.
 
 Saved per stroke point: [right, up] in m, the time since the first point in s, and the pointer pressure (0-1: a
 mouse reports 0.5 while pressed, a pen reports how hard it presses). Only the path and the slide speed are used for
@@ -47,7 +48,7 @@ now; the time and pressure are kept so a pen-drawn force profile can be added la
   <label>Slide speed (m/s) <input id="speed" type="number" value="0.08" min="0.01" max="0.3" step="0.01"></label>
   <table>
     <tr><td>Strokes</td><td id="strokes">0</td></tr>
-    <tr><td>Path length</td><td id="length">0 cm</td></tr>
+    <tr><td>Drawn length</td><td id="length">0 cm</td></tr>
     <tr><td>Slide time</td><td id="slide">0 s</td></tr>
     <tr><td>Whole run</td><td id="total">-</td></tr>
     <tr><td>Pointer</td><td id="pointer">-</td></tr>
@@ -57,7 +58,8 @@ now; the time and pressure are kept so a pen-drawn force profile can be added la
     Looking at the wall from the drone, ±1 m around the wall center (gray ring, where the sweep runs touch; MuJoCo's
     wall is 4 x 4 m around it; change RANGE at the top of the script to see more). Grid lines every 5 cm. The drone
     starts in front of the wall center, flies to the start of your first stroke and touches there (red dot); the
-    dashed lines are the straight slides between strokes. The path is smoothed (about 1 cm) and flown at a constant
+    dashed lines are where you lifted the pen: the pad lets go of the wall, backs off 5 cm, flies to the start of
+    the next stroke and pushes again there. The path is smoothed (about 1 cm) and flown at a constant
     speed with 0.3 s speed-up and slow-down, so how fast you draw doesn't matter.<br><br>
     For scale, the sweeps used lines of 10-15 cm and circles of 10-20 cm radius at 0.05-0.10 m/s.
   </div>
@@ -69,6 +71,8 @@ const WALL_EDGE = 2.0;          // m: MuJoCo's wall is 4 x 4 m around its center
 const RAMP_TIME = 0.3;          // s, as in scenario_generator.py
 const OTHER_SEGMENTS = [4.8, 5.3];   // s: hover, approach, push, settles and release around the slide
 const APPROACH_SPEED = 0.6;     // m/s: the approach's top speed (scenario_generator.py's move_to_wall)
+const HOP_DISTANCE = 0.041;     // m: between strokes the pad backs off 5 cm and flies to ~1 cm in front of the next
+const HOP_FIXED = 2.8;          // s per hop besides the flight: release, touch, push, settles
 
 const canvas = document.getElementById("wall");
 const context = canvas.getContext("2d");
@@ -126,7 +130,7 @@ function redraw() {
   context.fillText("right (cm) →", size - 80, size - 16);
   context.fillText("up (cm) ↑", 3, 12);
 
-  // The straight slides between strokes, then the strokes
+  // The flights between strokes (off the wall), then the strokes
   const all = strokes.concat(drawing ? [drawing] : []);
   all.forEach((stroke, i) => {
     if (i > 0) line([all[i - 1][all[i - 1].length - 1], stroke[0]], "#888", 1.5, true);
@@ -144,28 +148,33 @@ function redraw() {
   updateStats();
 }
 
-function pathPoints() {
-  // The whole flown path: every stroke, with straight slides in between
-  return [].concat(...strokes.map(stroke => stroke.map(p => [p[0], p[1]])));
-}
-
 function updateStats() {
-  const points = pathPoints();
-  let length = 0, outside = false;
-  for (let i = 1; i < points.length; i++) {
-    length += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
-    outside = outside || Math.max(Math.abs(points[i][0]), Math.abs(points[i][1])) > WALL_EDGE - 0.1;
-  }
+  // Slide time per stroke (each speeds up and slows down on its own), and the hops between strokes
   const speed = Math.max(parseFloat(document.getElementById("speed").value) || 0.08, 0.01);
-  const slide = length > 0 ? Math.max(length / speed, RAMP_TIME) + RAMP_TIME : 0;
+  let length = 0, slide = 0, hops = 0, outside = false;
+  strokes.forEach((stroke, k) => {
+    let strokeLength = 0;
+    for (let i = 1; i < stroke.length; i++) {
+      strokeLength += Math.hypot(stroke[i][0] - stroke[i - 1][0], stroke[i][1] - stroke[i - 1][1]);
+    }
+    stroke.forEach(p => { outside = outside || Math.max(Math.abs(p[0]), Math.abs(p[1])) > WALL_EDGE - 0.1; });
+    length += strokeLength;
+    slide += strokeLength > 1e-3 ? Math.max(strokeLength / speed, RAMP_TIME) + RAMP_TIME : 0.5;
+    if (k > 0) {
+      const previous = strokes[k - 1][strokes[k - 1].length - 1];
+      const hop = Math.hypot(stroke[0][0] - previous[0], stroke[0][1] - previous[1]);
+      hops += HOP_FIXED + Math.max(1.0, 1.875 * Math.hypot(HOP_DISTANCE, hop) / APPROACH_SPEED + 0.3);
+    }
+  });
   // A first point far from the center makes the approach longer (it starts about 35 cm out from the wall center)
-  const first = points.length ? Math.hypot(points[0][0], points[0][1]) : 0;
+  const first = strokes.length ? Math.hypot(strokes[0][0][0], strokes[0][0][1]) : 0;
   const approach = Math.max(0, 1.875 * Math.hypot(0.35, first) / APPROACH_SPEED - 1.4);
+  const extra = slide + hops + approach;
   document.getElementById("strokes").textContent = strokes.length;
   document.getElementById("length").textContent = (100 * length).toFixed(1) + " cm";
   document.getElementById("slide").textContent = slide.toFixed(1) + " s";
   document.getElementById("total").textContent = strokes.length
-    ? `${(slide + approach + OTHER_SEGMENTS[0]).toFixed(1)}-${(slide + approach + OTHER_SEGMENTS[1]).toFixed(1)} s` : "-";
+    ? `${(extra + OTHER_SEGMENTS[0]).toFixed(1)}-${(extra + OTHER_SEGMENTS[1]).toFixed(1)} s` : "-";
   document.getElementById("pointer").textContent = pointerType;
   document.getElementById("warning").textContent = outside
     ? "Part of the path is within 10 cm of the edge of MuJoCo's wall." : "";
